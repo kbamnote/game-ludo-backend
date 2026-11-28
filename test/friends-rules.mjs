@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { activeRoomFor, canStart, createRoom, doMove, doRoll, eliminateSeat, joinRoom, leaveRoom, markDisconnected, missRoll, setReady, setRoomVariant, snapshot, startMatch } from '../dist/room.js'
+import { activeRoomFor, canStart, createRoom, doMove, doRoll, eliminateSeat, joinRoom, leaveRoom, markDisconnected, missRoll, setReady, setRoomBotFill, setRoomVariant, snapshot, startMatch } from '../dist/room.js'
 import { HOME_STEP, YARD, createTokens, legalMoves } from '../dist/rules.js'
 import { TURN_MS } from '../dist/room.js'
 
@@ -87,6 +87,42 @@ test('two remaining Friends players sit opposite each other after the host leave
   assert.equal(room.hostId, 'player-1')
   assert.deepEqual(room.members.map(member => member.seat), [2, 0])
   assert.deepEqual(startMatch(room).seats, [0, 2])
+})
+
+test('Friends hosts can fill a four-seat table at kickoff with either two or three human players', () => {
+  for (const humans of [2, 3]) {
+    const room = roomWith(humans, 'teams')
+    const originalSeats = room.members.map(member => member.seat)
+    assert.match(canStart(room), /4 players/)
+    assert.ok(setRoomBotFill(room, 'player-1', true))
+    assert.ok(setRoomBotFill(room, 'host', 'true'))
+    assert.equal(setRoomBotFill(room, 'host', true), null)
+    assert.equal(snapshot(room).fillEmptySeats, true)
+    assert.equal(room.members.length, humans)
+    setReady(room, 'player-1', false)
+    assert.match(canStart(room), /ready/)
+    setReady(room, 'player-1', true)
+    assert.equal(canStart(room), null)
+    room.entry = 100
+    assert.deepEqual(startMatch(room).seats, [0, 1, 2, 3])
+    assert.deepEqual(room.members.filter(member => !member.bot).map(member => member.seat), originalSeats)
+    assert.equal(snapshot(room).members.filter(member => member.bot).length, 4 - humans)
+    assert.equal(room.prize, 100 * humans)
+    assert.ok(setRoomBotFill(room, 'host', false))
+  }
+})
+
+test('Friends bot fill remains optional and requires at least two humans', () => {
+  const solo = roomWith(1)
+  assert.equal(setRoomBotFill(solo, 'host', true), null)
+  assert.match(canStart(solo), /at least 2 players/)
+
+  const room = roomWith(2)
+  assert.equal(setRoomBotFill(room, 'host', true), null)
+  assert.equal(setRoomBotFill(room, 'host', false), null)
+  assert.equal(canStart(room), null)
+  assert.deepEqual(startMatch(room).seats, [0, 2])
+  assert.equal(room.members.some(member => member.bot), false)
 })
 
 test('Quick ends as soon as a single character makes it home', t => {

@@ -36,6 +36,7 @@ import {
   roomOfSocket,
   setReady,
   setRoomVariant,
+  setRoomBotFill,
   snapshot,
   startMatch,
   sweepIdleRooms,
@@ -163,7 +164,7 @@ function hasOtherLiveMatch(socket: Socket, target?: Room) {
   return Boolean(active && active !== target)
 }
 
-const liveMatchMessage = 'Resume or forfeit your live match before joining another table.'
+const liveMatchMessage = 'You already have a live match. Resume it from Home.'
 
 /** Runs a roll and tells the room, then lets bots/timeouts continue. */
 function performRoll(room: Room, seat: Seat, manual = true) {
@@ -293,6 +294,7 @@ io.on('connection', (socket) => {
       ack?.({ ok: false, error: 'playerId required' })
       return
     }
+    if (playerId.startsWith('bot:')) return ack?.({ ok: false, error: 'Bot seats are controlled by the server' })
     if (socket.data.playerId && socket.data.playerId !== playerId) {
       return ack?.({ ok: false, error: 'Reconnect to change accounts' })
     }
@@ -421,6 +423,17 @@ io.on('connection', (socket) => {
     if (!me || !room) return ack?.({ ok: false, error: 'Not in a room' })
     if (startingRooms.has(room)) return ack?.({ ok: false, error: 'This match is starting.' })
     const error = setRoomVariant(room, me.playerId, payload?.variant)
+    if (error) return ack?.({ ok: false, error })
+    ack?.({ ok: true, snapshot: snapshot(room) })
+    publish(room)
+  })
+
+  socket.on('room:bot-fill', (payload: { enabled?: unknown }, ack?: (r: unknown) => void) => {
+    const me = identityOf(socket)
+    const room = roomOfSocket(socket.id)
+    if (!me || !room) return ack?.({ ok: false, error: 'Not in a room' })
+    if (startingRooms.has(room)) return ack?.({ ok: false, error: 'This match is starting.' })
+    const error = setRoomBotFill(room, me.playerId, payload?.enabled)
     if (error) return ack?.({ ok: false, error })
     ack?.({ ok: true, snapshot: snapshot(room) })
     publish(room)

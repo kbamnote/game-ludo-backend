@@ -129,6 +129,7 @@ export interface Room {
   variant: GameVariant
   /** Seats this table fills before it starts. */
   size: TableSize
+  fillEmptySeats: boolean
   /** When a public table stops waiting for people and sits bots down. */
   fillBy: number
   code: string
@@ -149,6 +150,7 @@ export interface RoomSnapshot {
   prize: number
   variant: GameVariant
   size: TableSize
+  fillEmptySeats: boolean
   fillBy: number
   code: string
   hostId: string
@@ -191,6 +193,7 @@ export function createRoom(playerId: string, name: string, publicTable = false, 
     prize: 0,
     variant: table.variant,
     size: table.size,
+    fillEmptySeats: false,
     fillBy: Date.now() + PUBLIC_FILL_MS,
     code,
     hostId: playerId,
@@ -267,7 +270,7 @@ export function humansOf(room: Room): Member[] {
   return room.members.filter(member => !member.bot)
 }
 
-/** Sits a bot in every empty seat, so a public table never stalls on strangers. */
+/** Fill the remaining seats with server-controlled players. */
 export function fillWithBots(room: Room) {
   const taken = new Set(room.members.map(member => member.seat))
   const used = new Set(room.members.map(member => member.name))
@@ -354,18 +357,29 @@ export function setRoomVariant(room: Room, playerId: string, variant: unknown): 
   return null
 }
 
+export function setRoomBotFill(room: Room, playerId: string, enabled: unknown): string | null {
+  if (room.publicTable || room.size !== MAX_SEATS || room.phase !== 'lobby' || room.hostId !== playerId) {
+    return 'Only the Friends room host can change bot fill before a four-player match starts'
+  }
+  if (typeof enabled !== 'boolean') return 'Invalid bot fill setting'
+  room.fillEmptySeats = enabled
+  room.lastActivity = Date.now()
+  return null
+}
+
 /* ───────────────────────────── match ───────────────────────────── */
 
 export function canStart(room: Room): string | null {
   if (room.phase !== 'lobby') return 'Match already started'
   const seated = room.members.filter((m) => m.seat !== null)
-  if (room.variant === 'teams' && seated.length !== 4) return 'Team Up needs 4 players'
+  if (room.variant === 'teams' && seated.length !== MAX_SEATS && !room.fillEmptySeats) return 'Team Up needs 4 players'
   if (seated.length < 2) return 'Need at least 2 players'
   if (!seated.every((m) => m.ready)) return 'Everyone must be ready'
   return null
 }
 
 export function startMatch(room: Room, opensAt = Date.now(), introMs = MATCH_INTRO_MS): MatchState {
+  if (room.fillEmptySeats) fillWithBots(room)
   const seats = room.members
     .map((m) => m.seat)
     .filter((s): s is Seat => s !== null)
@@ -605,6 +619,7 @@ export function snapshot(room: Room, includeCharacters = false): RoomSnapshot {
     game: room.game,
     entry: room.entry,
     size: room.size,
+    fillEmptySeats: room.fillEmptySeats,
     fillBy: room.fillBy,
     prize: room.match ? room.prize : room.entry * humansOf(room).filter(member => member.seat !== null).length,
     variant: room.variant,
