@@ -120,6 +120,44 @@ try {
   reconnectedGuest.emit('room:leave')
   await stopped
   console.log('Friends match passed: seats only, starts muted, single-use admission, two-way audio and voice closes on leave.')
+
+  step = 'Online Ludo voice admission'
+  const [publicHost, publicGuest] = await Promise.all([connect('/'), connect('/')])
+  await call(publicHost, 'identify', { playerId: randomUUID(), name: 'Online Voice Host' })
+  await call(publicGuest, 'identify', { playerId: randomUUID(), name: 'Online Voice Guest' })
+  const table = { game: 'ludo', table: 'duel', entry: 0 }
+  const publicRoom = await call(publicHost, 'room:quick', table)
+  assert.equal(publicRoom.ok, true, publicRoom.error)
+  const publicCode = publicRoom.snapshot.code
+  assert.equal((await call(publicHost, 'match:voice', { code: publicCode })).ok, false, 'the lobby has no match voice')
+  const publicStarted = once(publicHost, 'match:started', { signal: AbortSignal.timeout(6000) })
+  assert.equal((await call(publicGuest, 'room:quick', table)).snapshot.code, publicCode)
+  await publicStarted
+  const [publicHostMic, publicGuestMic] = await Promise.all([connect(), connect()])
+  const [publicHostTicket, publicGuestTicket] = await Promise.all([publicHost, publicGuest].map(async socket => {
+    const granted = await call(socket, 'match:voice', { code: publicCode })
+    assert.equal(granted.ok, true, granted.error)
+    return granted.ticket
+  }))
+  const [first, second] = await Promise.all([
+    call(publicHostMic, 'enterMatch', publicHostTicket), call(publicGuestMic, 'enterMatch', publicGuestTicket),
+  ])
+  assert.equal(first.matchId, second.matchId)
+  assert.notEqual(first.matchId, hosted.matchId)
+  step = 'Online Ludo two-way audio'
+  for (const [sender, receiver] of [[publicHostMic, publicGuestMic], [publicGuestMic, publicHostMic]]) {
+    const unmuted = waitForUnmute(sender)
+    sender.emit('mute', false)
+    await unmuted
+    const delivered = once(receiver, 'audio', { signal: AbortSignal.timeout(3000) })
+    sender.emit('audio', frame)
+    assert.deepEqual(await delivered, [sender.id, frame])
+  }
+  step = 'Online Ludo voice disconnect on leave'
+  const publicStopped = once(publicGuestMic, 'disconnect', { signal: AbortSignal.timeout(3000) })
+  publicGuest.emit('room:leave')
+  await publicStopped
+  console.log('Online Ludo passed: active-match admission, isolated two-way audio and voice closes on leave.')
 } catch (error) {
   console.error('Voice test failed during ' + step)
   throw error

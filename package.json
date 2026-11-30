@@ -15,6 +15,7 @@
     "test": "node --test test/accounts.mjs test/admin.mjs test/metaperson.mjs test/friends-rules.mjs test/public-tables.mjs test/snakes-rules.mjs test/match-pots.mjs test/voice-startup.mjs && node test/two-client-match.mjs"
   },
   "dependencies": {
+    "chess.js": "1.4.0",
     "face-api.js": "0.22.2",
     "fflate": "^0.8.2",
     "mongodb": "^7.9.1",

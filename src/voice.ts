@@ -28,6 +28,7 @@ export function serveVoice(path: string, res: ServerResponse) {
 }
 
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const loungeCode = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$/
 const frameBytes = 960 // 20 ms of mono signed 16-bit PCM at 24 kHz
 type Member = { id: string; name: string; muted: boolean; seat?: number }
 type Lounge = Map<string, Member>
@@ -38,11 +39,11 @@ export function attachVoice(io: Server) {
   const tickets = new Map<string, { socketId: string; roomCode: string }>()
   const matchSessions = new Map<string, () => void>()
   const gameSocketsByVoice = new Map<string, string>()
-  const friendsRoom = (id: string) => {
+  const voiceMatch = (id: string) => {
     const room = roomOfSocket(id)
     const member = room?.members.find(member => member.socketId === id && member.connected && member.seat !== null)
     const seat = member?.seat
-    return room?.phase === 'playing' && !room.publicTable && room.match && member && seat != null
+    return room?.phase === 'playing' && (!room.publicTable || room.game === 'ludo') && room.match && member && seat != null
       ? { room, member, seat, opensAt: room.match.opensAt } : undefined
   }
   io.on('connection', socket => {
@@ -58,9 +59,9 @@ export function attachVoice(io: Server) {
     socket.on('disconnect', exitVoice)
     socket.on('match:voice', (request, reply) => {
       if (typeof reply !== 'function') return
-      const match = friendsRoom(socket.id)
+      const match = voiceMatch(socket.id)
       if (!match || (request?.code !== undefined && request.code !== match.room.code)) {
-        return reply({ ok: false, code: 'VOICE_SEAT_REQUIRED', error: 'Join a Friends match to use its voice chat.' })
+        return reply({ ok: false, code: 'VOICE_SEAT_REQUIRED', error: 'Join an active match to use its voice chat.' })
       }
       clearTicket()
       ticket = randomBytes(24).toString('base64url')
@@ -102,7 +103,7 @@ export function attachVoice(io: Server) {
       if (code || typeof ticket !== 'string') return reply({ error: 'Invalid match voice session.' })
       const grant = tickets.get(ticket)
       if (grant) tickets.delete(ticket)
-      const match = grant && friendsRoom(grant.socketId)
+      const match = grant && voiceMatch(grant.socketId)
       if (!grant || !match || match.room.code !== grant.roomCode) {
         return reply({ error: 'Reopen Voice chat in your match to connect.' })
       }
@@ -129,7 +130,7 @@ export function attachVoice(io: Server) {
         do { key = Array.from({ length: 8 }, () => alphabet[randomInt(alphabet.length)]).join('') } while (rooms.has(key))
         rooms.set(key, new Map())
       }
-      const room = typeof key === 'string' ? rooms.get(key) : undefined
+      const room = typeof key === 'string' && loungeCode.test(key) ? rooms.get(key) : undefined
       if (!room) return reply({ error: 'Lounge not found. Check the eight-character code.' })
       if (room.size >= 4) return reply({ error: 'This lounge has four players already.' })
       join(key, room, name, reply)
