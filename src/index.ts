@@ -12,6 +12,8 @@ import { serveMetaPerson } from './metaperson.js'
 import { attachVoice, serveVoice } from './voice.js'
 import { attachOnlineChess } from './onlineChess.js'
 import { attachOnlineTicTacToe } from './onlineTicTacToe.js'
+import { attachOnlineCarrom } from './onlineCarrom.js'
+import { attachOnlineMiniGolf } from './onlineMiniGolf.js'
 import type { Seat } from './rules.js'
 import { randomWeapon } from './weapons.js'
 import { readGame } from './games.js'
@@ -98,6 +100,8 @@ const io = new Server(http, {
 attachVoice(io)
 attachOnlineChess(io.of('/chess'))
 attachOnlineTicTacToe(io.of('/tic-tac-toe'))
+attachOnlineCarrom(io.of('/carrom'))
+attachOnlineMiniGolf(io.of('/mini-golf'))
 
 /* ───────────────────────────── helpers ───────────────────────────── */
 
