@@ -14,6 +14,9 @@ import { attachOnlineChess } from './onlineChess.js'
 import { attachOnlineTicTacToe } from './onlineTicTacToe.js'
 import { attachOnlineCarrom } from './onlineCarrom.js'
 import { attachOnlineMiniGolf } from './onlineMiniGolf.js'
+import { attachOnlineBowling } from './onlineBowling.js'
+import { attachOnlineAirHockey } from './onlineAirHockey.js'
+import { attachQuickCricket } from './onlineQuickCricket.js'
 import type { Seat } from './rules.js'
 import { randomWeapon } from './weapons.js'
 import { readGame } from './games.js'
@@ -102,6 +105,9 @@ attachOnlineChess(io.of('/chess'))
 attachOnlineTicTacToe(io.of('/tic-tac-toe'))
 attachOnlineCarrom(io.of('/carrom'))
 attachOnlineMiniGolf(io.of('/mini-golf'))
+attachOnlineBowling(io.of('/bowling'))
+attachOnlineAirHockey(io.of('/air-hockey'))
+attachQuickCricket(io.of('/cricket'))
 
 /* ───────────────────────────── helpers ───────────────────────────── */
 
