@@ -29,6 +29,7 @@ export function serveVoice(path: string, res: ServerResponse) {
 
 const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const loungeCode = /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{8}$/
+const gameRoomPattern = /^[a-z-]+:[A-Za-z0-9_-]{4,48}$/
 const frameBytes = 960 // 20 ms of mono signed 16-bit PCM at 24 kHz
 type Member = { id: string; name: string; muted: boolean; seat?: number }
 type Lounge = Map<string, Member>
@@ -133,6 +134,19 @@ export function attachVoice(io: Server) {
       const room = typeof key === 'string' && loungeCode.test(key) ? rooms.get(key) : undefined
       if (!room) return reply({ error: 'Lounge not found. Check the eight-character code.' })
       if (room.size >= 4) return reply({ error: 'This lounge has four players already.' })
+      join(key, room, name, reply)
+    })
+    socket.on('enterGameRoom', (request, reply) => {
+      if (typeof reply !== 'function') return
+      if (code) return reply({ error: 'Leave your current lounge first.' })
+      if (typeof request?.room !== 'string' || !gameRoomPattern.test(request.room)) {
+        return reply({ error: 'Invalid game voice room.' })
+      }
+      const name = typeof request?.name === 'string' ? request.name.trim().slice(0, 16) || 'Player' : 'Player'
+      const key = 'game:' + request.room
+      const room = rooms.get(key) ?? new Map()
+      if (room.size >= 4) return reply({ error: 'This voice room is full.' })
+      rooms.set(key, room)
       join(key, room, name, reply)
     })
     socket.on('mute', (muted) => {

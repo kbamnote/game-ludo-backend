@@ -5,11 +5,13 @@ const nameField = el('name')
 const codeField = el('code')
 const params = new URLSearchParams(location.hash.slice(1))
 const matchTicket = params.get('match')
-const autoJoinMatch = !!matchTicket && params.get('auto') === '1'
+const gameRoomKey = params.get('room')
+const isEmbeddedChat = Boolean(matchTicket || gameRoomKey)
+const autoJoinMatch = isEmbeddedChat && params.get('auto') === '1'
 const autoStartMic = autoJoinMatch && params.get('mic') === '1'
 let startMatchMic = autoStartMic
 nameField.value = params.get('name')?.slice(0, 16) || 'Player'
-if (matchTicket) {
+if (isEmbeddedChat) {
   document.documentElement.classList.add('match-chat')
   el('setup').hidden = true
   el('matchSetup').hidden = autoJoinMatch
@@ -213,14 +215,18 @@ function enter(create) {
   el('create').disabled = el('join').disabled = el('joinMatch').disabled = true
   notice('Connecting to the voice room…')
   session.on('connect_error', () => leave('Could not reach the Ludo voice server. Try again.'))
-  session.on('disconnect', () => leave(matchTicket
+  session.on('disconnect', () => leave(isEmbeddedChat
     ? 'Voice disconnected. Close and reopen Voice chat to reconnect.'
     : 'Voice disconnected. You can rejoin with your room code.'))
   session.on('roster', roster)
   session.on('audio', play)
   session.on('connect', () => {
-    const event = matchTicket ? 'enterMatch' : 'enter'
-    const payload = matchTicket ?? { create, code, name: nameField.value }
+    const event = matchTicket ? 'enterMatch' : gameRoomKey ? 'enterGameRoom' : 'enter'
+    const payload = matchTicket
+      ? matchTicket
+      : gameRoomKey
+      ? { room: gameRoomKey, name: nameField.value }
+      : { create, code, name: nameField.value }
     session.timeout(8000).emit(event, payload, (error, reply) => {
       if (session !== socket) return
       if (error || !reply?.code) return leave(reply?.error || 'The voice server did not respond.')
@@ -251,7 +257,7 @@ function enter(create) {
 }
 
 function setSpeakerMuted(muted) {
-  if (!matchTicket || typeof muted !== 'boolean' || muted === speakerMuted) return
+  if (!isEmbeddedChat || typeof muted !== 'boolean' || muted === speakerMuted) return
   speakerMuted = muted
   if (speaker) speaker.gain.value = muted ? 0 : 1
   if (muted) playAt.clear()

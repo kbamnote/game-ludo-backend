@@ -6,6 +6,16 @@ import { mongoAdmin, sqliteAdmin, type Activity, type AdminStore } from './admin
 
 export type Provider = 'google' | 'facebook'
 export type Account = { id: string; provider: Provider | 'guest'; name: string; coins: number; diamonds: number; avatar: number | null }
+export type FriendSource = 'game' | 'facebook'
+export type FriendSummary = {
+  id: string
+  name: string
+  provider: Provider | 'guest'
+  avatar: number | null
+  source: FriendSource
+  addedAt: number
+}
+export type PlayerSearchResult = Pick<Account, 'id' | 'name' | 'provider' | 'avatar'>
 type OAuthReturnTarget = 'app' | 'web' | 'expoGo'
 const returnTargets = ['app', 'web', 'expoGo'] as const
 type OAuthClaim = { verifier: string; returnTarget: OAuthReturnTarget }
@@ -35,6 +45,11 @@ interface AccountStore {
   claimOAuth(state: string, provider: Provider): OAuthClaim | undefined | Promise<OAuthClaim | undefined>
   finishOAuth(state: string, result?: { accountId: string; receiptHash: string }): void | Promise<void>
   oauthAccount(requestHash: string, receiptHash: string): Account | undefined | Promise<Account | undefined>
+  listFriends(accountId: string): FriendSummary[] | Promise<FriendSummary[]>
+  addFriend(accountId: string, friendId: string, source: FriendSource): FriendSummary | undefined | Promise<FriendSummary | undefined>
+  removeFriend(accountId: string, friendId: string): boolean | Promise<boolean>
+  searchAccounts(query: string, excludeId: string): PlayerSearchResult[] | Promise<PlayerSearchResult[]>
+  saveFacebookFriends(accountId: string, facebookSubjects: string[]): number | Promise<number>
 }
 
 export class AccountStorageUnavailable extends Error {}
@@ -96,6 +111,14 @@ function sqliteStore(file: string): AccountStore {
         receipt_hash TEXT,
         account_id TEXT REFERENCES accounts(id)
       );
+      CREATE TABLE IF NOT EXISTS friends (
+        account_id TEXT NOT NULL REFERENCES accounts(id),
+        friend_id TEXT NOT NULL REFERENCES accounts(id),
+        source TEXT NOT NULL DEFAULT 'game',
+        added_at INTEGER NOT NULL,
+        PRIMARY KEY (account_id, friend_id)
+      );
+      CREATE INDEX IF NOT EXISTS friends_account ON friends(account_id, added_at DESC);
     `)
   } catch (error) {
     db.close()
@@ -198,11 +221,64 @@ function sqliteStore(file: string): AccountStore {
         .get(requestHash, receiptHash, Date.now()) as { account_id: string } | undefined
       return attempt && getAccount(attempt.account_id)
     },
+    listFriends(accountId) {
+      return db.prepare(`
+        SELECT a.id, a.name, a.provider, a.avatar, f.source, f.added_at AS addedAt
+        FROM friends f
+        JOIN accounts a ON a.id = f.friend_id
+        WHERE f.account_id = ?
+        ORDER BY f.added_at DESC
+      `).all(accountId) as FriendSummary[]
+    },
+    addFriend(accountId, friendId, source) {
+      if (accountId === friendId) return undefined
+      const friend = getAccount(friendId)
+      if (!friend) return undefined
+      const now = Date.now()
+      db.prepare(`
+        INSERT INTO friends (account_id, friend_id, source, added_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT(account_id, friend_id) DO UPDATE SET source = CASE WHEN excluded.source = 'facebook' THEN 'facebook' ELSE friends.source END
+      `).run(accountId, friendId, source, now)
+      return { id: friend.id, name: friend.name, provider: friend.provider, avatar: friend.avatar, source, addedAt: now }
+    },
+    removeFriend(accountId, friendId) {
+      return db.prepare('DELETE FROM friends WHERE account_id = ? AND friend_id = ?').run(accountId, friendId).changes > 0
+    },
+    searchAccounts(query, excludeId) {
+      const clean = query.trim()
+      if (!clean) return []
+      const pattern = '%' + clean.replace(/[%_\\]/g, '\\$&') + '%'
+      return db.prepare(`
+        SELECT id, name, provider, avatar FROM accounts
+        WHERE id != ? AND (id = ? OR name LIKE ? ESCAPE '\\')
+        ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END, name ASC
+        LIMIT 12
+      `).all(excludeId, clean, pattern, clean) as PlayerSearchResult[]
+    },
+    saveFacebookFriends(accountId, facebookSubjects) {
+      if (!facebookSubjects.length) return 0
+      const now = Date.now()
+      const find = db.prepare("SELECT id FROM accounts WHERE provider = 'facebook' AND subject = ?")
+      const insert = db.prepare(`
+        INSERT INTO friends (account_id, friend_id, source, added_at) VALUES (?, ?, 'facebook', ?)
+        ON CONFLICT(account_id, friend_id) DO UPDATE SET source = 'facebook'
+      `)
+      let count = 0
+      for (const subject of facebookSubjects) {
+        const row = find.get(subject) as { id: string } | undefined
+        if (row && row.id !== accountId) {
+          insert.run(accountId, row.id, now)
+          count++
+        }
+      }
+      return count
+    },
   }
 }
 
 type MongoAccount = Omit<AccountRecord, 'id'> & { _id: string }
 type MongoSession = { _id: string; accountId: string; expires: Date }
+type MongoFriend = { accountId: string; friendId: string; source: FriendSource; addedAt: number }
 type MongoAttempt = Omit<OAuthStart, 'expires' | 'state'> & {
   _id: string
   expires: Date
@@ -226,6 +302,7 @@ async function mongoStore(uri: string): Promise<AccountStore> {
   const database = client.db(process.env.MONGODB_DATABASE || 'cgp')
   const accounts = database.collection<MongoAccount>('accounts')
   const sessions = database.collection<MongoSession>('sessions')
+  const friends = database.collection<MongoFriend>('friends')
   const oauth = database.collection<MongoAttempt>('oauth')
   const pots = database.collection<Omit<MatchPot, 'id'> & { _id: string }>('match_pots')
   let admin: AdminStore
@@ -234,6 +311,7 @@ async function mongoStore(uri: string): Promise<AccountStore> {
     await Promise.all([
       accounts.createIndex({ provider: 1, subject: 1 }, { unique: true }),
       sessions.createIndex({ expires: 1 }, { expireAfterSeconds: 0 }),
+      friends.createIndex({ accountId: 1, friendId: 1 }, { unique: true }),
       pots.createIndex({ expiresAt: 1 }),
       oauth.createIndexes([
         { key: { requestHash: 1 }, unique: true },
@@ -338,6 +416,65 @@ async function mongoStore(uri: string): Promise<AccountStore> {
     async oauthAccount(requestHash, receiptHash) {
       const attempt = await oauth.findOne({ requestHash, receiptHash, status: 'done', expires: { $gt: new Date() } })
       return attempt?.accountId ? getAccount(attempt.accountId) : undefined
+    },
+    async listFriends(accountId) {
+      const rows = await friends.find({ accountId }).sort({ addedAt: -1 }).toArray()
+      if (!rows.length) return []
+      const ids = rows.map(r => r.friendId)
+      const list = await accounts.find({ _id: { $in: ids } }).toArray()
+      const byId = new Map(list.map(a => [a._id, a]))
+      const result: FriendSummary[] = []
+      for (const row of rows) {
+        const acc = byId.get(row.friendId)
+        if (acc) result.push({ id: acc._id, name: acc.name, provider: acc.provider, avatar: acc.avatar, source: row.source, addedAt: row.addedAt })
+      }
+      return result
+    },
+    async addFriend(accountId, friendId, source) {
+      if (accountId === friendId) return undefined
+      const friend = await getAccount(friendId)
+      if (!friend) return undefined
+      const now = Date.now()
+      await friends.updateOne(
+        { accountId, friendId },
+        {
+          $setOnInsert: { accountId, friendId, addedAt: now, ...(source === 'facebook' ? {} : { source }) },
+          ...(source === 'facebook' ? { $set: { source: 'facebook' as const } } : {}),
+        },
+        { upsert: true },
+      )
+      return { id: friend.id, name: friend.name, provider: friend.provider, avatar: friend.avatar, source, addedAt: now }
+    },
+    async removeFriend(accountId, friendId) {
+      const result = await friends.deleteOne({ accountId, friendId })
+      return result.deletedCount > 0
+    },
+    async searchAccounts(query, excludeId) {
+      const clean = query.trim()
+      if (!clean) return []
+      const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const rows = await accounts.find({
+        _id: { $ne: excludeId },
+        $or: [{ _id: clean }, { name: { $regex: escaped, $options: 'i' } }],
+      }, { projection: { _id: 1, name: 1, provider: 1, avatar: 1 }, limit: 12 }).toArray()
+      return rows.map(r => ({ id: r._id, name: r.name, provider: r.provider, avatar: r.avatar }))
+    },
+    async saveFacebookFriends(accountId, facebookSubjects) {
+      if (!facebookSubjects.length) return 0
+      const matched = await accounts.find(
+        { provider: 'facebook', subject: { $in: facebookSubjects }, _id: { $ne: accountId } },
+        { projection: { _id: 1 } },
+      ).toArray()
+      if (!matched.length) return 0
+      const now = Date.now()
+      await friends.bulkWrite(matched.map(m => ({
+        updateOne: {
+          filter: { accountId, friendId: m._id },
+          update: { $setOnInsert: { accountId, friendId: m._id, addedAt: now }, $set: { source: 'facebook' as const } },
+          upsert: true,
+        },
+      })))
+      return matched.length
     },
   }
 }

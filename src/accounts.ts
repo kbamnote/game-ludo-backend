@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { accountStore, AccountStorageUnavailable, type Account, type Provider } from './accountStore.js'
 import { trackActivity } from './adminTracking.js'
 import { readLocalMatchReport } from './localMatchReport.js'
-import { activeRoomFor } from './room.js'
+import { activeRoomFor, allRooms } from './room.js'
 
 const WELCOME_COINS = 1000
 const WELCOME_DIAMONDS = 10
@@ -156,6 +156,26 @@ async function finishOAuth(res: ServerResponse, provider: Provider, params: URLS
       ? profile.name.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim().slice(0, 16).replace(/[\uD800-\uDBFF]$/, '').trimEnd()
       : undefined
     const account = await accountFor(provider, digest(subject), displayName)
+    if (provider === 'facebook') {
+      try {
+        const friendsUrl = new URL('https://graph.facebook.com/' + facebookVersion + '/me/friends')
+        friendsUrl.searchParams.set('fields', 'id')
+        friendsUrl.searchParams.set('limit', '100')
+        friendsUrl.searchParams.set('appsecret_proof', createHmac('sha256', config.secret).update(token).digest('hex'))
+        const friendsRes = await fetch(friendsUrl, {
+          headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(8000),
+        })
+        if (friendsRes.ok) {
+          const friendsBody = await friendsRes.json() as { data?: { id?: unknown }[] }
+          const subjects = (friendsBody.data ?? [])
+            .map(entry => typeof entry.id === 'string' && entry.id ? digest(entry.id) : null)
+            .filter((value): value is string => value !== null)
+          if (subjects.length) await store.saveFacebookFriends(account.id, subjects)
+        }
+      } catch {
+        // Best-effort sync; Facebook sign-in still succeeds if user_friends is unavailable.
+      }
+    }
     const receipt = randomKey()
     await store.finishOAuth(state, { accountId: account.id, receiptHash: digest(receipt) })
     const returnUrl = attempt.returnTarget === 'expoGo' ? configuredExpoGoReturnUrl
@@ -173,7 +193,7 @@ async function finishOAuth(res: ServerResponse, provider: Provider, params: URLS
 export async function serveAccounts(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type')
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS')
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
   if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return }
 
   try {
@@ -213,7 +233,7 @@ export async function serveAccounts(req: IncomingMessage, res: ServerResponse) {
       const url = new URL(config.authorize)
       url.search = new URLSearchParams({
         client_id: config.id, redirect_uri: config.redirect, response_type: 'code',
-        scope: provider === 'google' ? 'openid profile' : 'public_profile', state,
+        scope: provider === 'google' ? 'openid profile' : 'public_profile,user_friends', state,
       }).toString()
       if (provider === 'google') {
         url.searchParams.set('code_challenge', createHash('sha256').update(verifier).digest('base64url'))
@@ -231,12 +251,49 @@ export async function serveAccounts(req: IncomingMessage, res: ServerResponse) {
       if (!account) throw new HttpError(410, 'Sign-in ended. Please try again.')
       return json(res, 200, await sessionFor(account, requestKey))
     }
-    if (pathname === '/auth/me' || pathname === '/auth/avatar' || pathname === '/auth/local-match' || pathname === '/auth/active-room') {
+    if (pathname === '/auth/me' || pathname === '/auth/avatar' || pathname === '/auth/local-match' || pathname === '/auth/active-room'
+        || pathname === '/auth/friends' || pathname === '/auth/friends/search') {
       const account = await authenticatedAccount(req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1])
       if (!account) throw new HttpError(401, 'Your session expired. Please sign in again.')
       if (req.method === 'GET' && pathname === '/auth/me') return json(res, 200, account)
       if (req.method === 'GET' && pathname === '/auth/active-room') {
         return json(res, 200, { code: activeRoomFor(account.id)?.code ?? null })
+      }
+      if (req.method === 'GET' && pathname === '/auth/friends') {
+        const store = await accountStore()
+        const list = await store.listFriends(account.id)
+        const rooms = allRooms()
+        const friends = list.map(friend => {
+          const lobby = rooms.find(room => !room.publicTable && room.phase === 'lobby'
+            && room.members.some(member => member.playerId === friend.id && member.connected))
+          const inGame = rooms.some(room => room.members.some(member => member.playerId === friend.id && member.connected))
+          return { ...friend, online: inGame, roomCode: lobby?.code ?? null }
+        })
+        return json(res, 200, { friends })
+      }
+      if (req.method === 'GET' && pathname === '/auth/friends/search') {
+        const query = searchParams.get('q') ?? ''
+        const store = await accountStore()
+        const results = await store.searchAccounts(query, account.id)
+        return json(res, 200, { results })
+      }
+      if (req.method === 'POST' && pathname === '/auth/friends') {
+        const { friendId, source } = await body(req)
+        if (typeof friendId !== 'string' || !friendId.startsWith('acct_') || friendId.length > 80) {
+          throw new HttpError(400, 'Enter a valid Player ID.')
+        }
+        if (friendId === account.id) throw new HttpError(400, 'You cannot add yourself.')
+        const store = await accountStore()
+        const friend = await store.addFriend(account.id, friendId, source === 'facebook' ? 'facebook' : 'game')
+        if (!friend) throw new HttpError(404, 'Player not found.')
+        return json(res, 200, { friend: { ...friend, online: false, roomCode: null } })
+      }
+      if (req.method === 'DELETE' && pathname === '/auth/friends') {
+        const { friendId } = await body(req)
+        if (typeof friendId !== 'string' || !friendId) throw new HttpError(400, 'Invalid friend ID.')
+        const store = await accountStore()
+        const removed = await store.removeFriend(account.id, friendId)
+        return json(res, 200, { ok: removed })
       }
       if (req.method === 'POST' && pathname === '/auth/local-match') {
         const match = readLocalMatchReport(await body(req), account)

@@ -17,6 +17,8 @@ import { attachOnlineMiniGolf } from './onlineMiniGolf.js'
 import { attachOnlineBowling } from './onlineBowling.js'
 import { attachOnlineAirHockey } from './onlineAirHockey.js'
 import { attachQuickCricket } from './onlineQuickCricket.js'
+import { attachOnlineTurboRacer } from './onlineTurboRacer.js'
+import { attachOnlineArcade } from './onlineArcade.js'
 import type { Seat } from './rules.js'
 import { randomWeapon } from './weapons.js'
 import { readGame } from './games.js'
@@ -56,6 +58,7 @@ import {
 
 const PORT = Number(process.env.PORT ?? 8080)
 const reactions = new Set(['knife', 'heart', 'cactus', 'orange', 'snowball', 'duck', 'gift', 'bomb'])
+const quickEmojis = new Set(['😂', '🔥', '👏', '😮', '😭', '😡', '🎉', '👍'])
 const reactionAvailableAt = new WeakMap<Room, number>()
 const soundAvailableAt = new WeakMap<Room, number>()
 const MATCH_SOUND_COUNT = 18
@@ -108,6 +111,8 @@ attachOnlineMiniGolf(io.of('/mini-golf'))
 attachOnlineBowling(io.of('/bowling'))
 attachOnlineAirHockey(io.of('/air-hockey'))
 attachQuickCricket(io.of('/cricket'))
+attachOnlineTurboRacer(io.of('/turbo-racer'))
+attachOnlineArcade(io.of('/arcade'))
 
 /* ───────────────────────────── helpers ───────────────────────────── */
 
@@ -520,6 +525,21 @@ io.on('connection', (socket) => {
     trackMatchActivity(room, sender.seat, 'match.reaction', payload.kind)
     io.to(room.code).emit('match:reaction', { roomCode: room.code, kind: payload.kind, from: sender.seat,
       to: payload.to, tokenId, serverNow: now, startsAt: now + REACTION_LEAD_MS })
+    reply({ ok: true })
+  })
+
+  socket.on('match:emoji', (payload: { emoji?: unknown; to?: unknown }, reply?: (r: unknown) => void) => {
+    if (typeof reply !== 'function') return
+    const room = roomOfSocket(socket.id)
+    const sender = room?.members.find(member => member.socketId === socket.id && member.connected)
+    if (room?.phase !== 'playing' || !room.match || !sender || sender.seat === null ||
+      room.match.eliminated.includes(sender.seat)) return reply({ ok: false, error: 'Join an active match first.' })
+    if (typeof payload?.emoji !== 'string' || !quickEmojis.has(payload.emoji) || !room.members.some(
+      member => member.seat !== null && member.connected && member.seat === payload.to && member.seat !== sender.seat
+        && !room.match?.eliminated.includes(member.seat),
+    )) return reply({ ok: false, error: 'Choose a connected player and an emoji.' })
+    trackMatchActivity(room, sender.seat, 'match.emoji', payload.emoji)
+    io.to(room.code).emit('match:emoji', { roomCode: room.code, emoji: payload.emoji, from: sender.seat, to: payload.to })
     reply({ ok: true })
   })
 
