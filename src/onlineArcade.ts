@@ -32,12 +32,18 @@ type Seat = 0 | 1
 type Player = { id: string; name: string; score: number; over: boolean }
 type Reply = (result: { ok: true } | { ok: false; error: string }) => void
 type Result = { winner: Seat | null; reason: 'score' | 'collapse' | 'left' | 'disconnect' }
+type MatchLifecycle = 'WAITING' | 'MATCH_FOUND' | 'IN_GAME' | 'COMPLETED' | 'DISCONNECTED' | 'RECONNECTING'
 
 type Match = {
   id: string
   game: ArcadeGameId
   mode: 'friends' | 'online'
   seed: number
+  lifecycle: MatchLifecycle
+  seq: number
+  recentEvents: Array<Record<string, unknown> & { matchId: string; seq: number; eventId: string }>
+  lastHitAt: Partial<Record<Seat, number>>
+  lastCardWinAt: number
   players: [Player, Player]
   turn: Seat
   round: number
@@ -70,6 +76,8 @@ export function attachOnlineArcade(namespace: Namespace) {
         game: match.game,
         mode: match.mode,
         seed: match.seed,
+        lifecycle: match.lifecycle,
+        seq: match.seq,
         seat,
         turn: match.turn,
         round: match.round,
@@ -86,8 +94,15 @@ export function attachOnlineArcade(namespace: Namespace) {
   }
 
   function emitMatchEvent(match: Match, event: Record<string, unknown>) {
+    match.seq += 1
+    const envelope = { matchId: match.id, seq: match.seq, eventId: randomUUID(), ...event }
+    // Buffer non-high-frequency events for reconnect state recovery
+    if (event.type !== 'move') {
+      match.recentEvents.push(envelope)
+      if (match.recentEvents.length > 24) match.recentEvents.shift()
+    }
     for (const p of match.players) {
-      if (matches.get(p.id) === match) connected.get(p.id)?.emit('arcade:event', { matchId: match.id, ...event })
+      if (matches.get(p.id) === match) connected.get(p.id)?.emit('arcade:event', envelope)
     }
   }
 
@@ -108,6 +123,11 @@ export function attachOnlineArcade(namespace: Namespace) {
       game,
       mode,
       seed: randomInt(1, 2_000_000_000),
+      lifecycle: 'IN_GAME',
+      seq: 0,
+      recentEvents: [],
+      lastHitAt: {},
+      lastCardWinAt: 0,
       players: [
         { id: p0.id, name: p0.name, score: 0, over: false },
         { id: p1.id, name: p1.name, score: 0, over: false },
@@ -125,6 +145,7 @@ export function attachOnlineArcade(namespace: Namespace) {
 
   function finish(match: Match, result: Result) {
     match.result = result
+    match.lifecycle = 'COMPLETED'
     Object.values(match.disconnects).forEach(clearTimeout)
     match.disconnects = {}
     setTimeout(() => {
@@ -154,7 +175,12 @@ export function attachOnlineArcade(namespace: Namespace) {
       const seat = seatOf(current, player.id)
       clearTimeout(current.disconnects[seat])
       delete current.disconnects[seat]
+      if (!current.result) current.lifecycle = 'IN_GAME'
       publishMatch(current)
+      // Replay recent non-move events for seamless state recovery after reconnect
+      for (const ev of current.recentEvents) {
+        socket.emit('arcade:event', ev)
+      }
     } else {
       publish(player.id)
     }
@@ -350,7 +376,12 @@ export function attachOnlineArcade(namespace: Namespace) {
           return reply?.({ ok: true })
         }
         if (action.type === 'hit') {
-          const damage = typeof action.damage === 'number' ? Math.max(0, Math.min(50, Math.round(action.damage))) : 25
+          const now = Date.now()
+          if (now - (match.lastHitAt[seat] ?? 0) < 280) {
+            return reply?.({ ok: false, error: 'Hit rate limit exceeded.' })
+          }
+          match.lastHitAt[seat] = now
+          const damage = typeof action.damage === 'number' ? Math.max(0, Math.min(25, Math.round(action.damage))) : 25
           match.players[seat].score = Math.min(100, match.players[seat].score + damage)
           emitMatchEvent(match, { type: 'hit', by: seat, damage })
           if (match.players[seat].score >= 100) {
@@ -383,6 +414,11 @@ export function attachOnlineArcade(namespace: Namespace) {
           return reply?.({ ok: true })
         }
         if (action.type === 'winRound') {
+          const now = Date.now()
+          if (now - match.lastCardWinAt < 750) {
+            return reply?.({ ok: false, error: 'Duplicate round win rejected.' })
+          }
+          match.lastCardWinAt = now
           match.players[seat].score += 1
           match.round += 1
           emitMatchEvent(match, { type: 'winRound', by: seat })
