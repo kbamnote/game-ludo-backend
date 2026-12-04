@@ -10,6 +10,7 @@ type Match={ids:Pair<string>;round:CricketRound;timer?:ReturnType<typeof setTime
   grace:Pair<ReturnType<typeof setTimeout>|null>}
 type Ack=(reply:{ok:boolean;error?:string;now?:number})=>void
 type Request={id?:unknown;sequence?:unknown;shot?:unknown}|null
+const MAX_INPUT_TRAVEL_MS = 100
 
 export function attachQuickCricket(namespace:Namespace) {
   const sockets=new Map<string,Socket>()
@@ -47,7 +48,7 @@ export function attachQuickCricket(namespace:Namespace) {
         else if(round.phase==='delivery')match.round=resolveBall(round,null,null,now)
         else match.round=advanceCricket(round,now)
         schedule(match)
-      },Math.max(0,round.deadline-Date.now())).unref()
+      },Math.max(0,round.deadline-Date.now()) + (round.phase==='delivery' ? MAX_INPUT_TRAVEL_MS : 0)).unref()
     }
     update(match)
   }
@@ -89,6 +90,17 @@ export function attachQuickCricket(namespace:Namespace) {
       update(match)
     } else publish(id)
     const active=()=>sockets.get(id)===socket
+    let travelMs=0
+    let measuring=false
+    function measureTravel(){
+      if(measuring)return
+      measuring=true
+      const sent=performance.now()
+      socket.timeout(1200).emit('cricket:ping',(error:Error|null)=>{
+        measuring=false
+        if(!error)travelMs=Math.min(MAX_INPUT_TRAVEL_MS,(performance.now()-sent)/2)
+      })
+    }
     const isAck=(ack:unknown):ack is Ack=>active() && typeof ack==='function'
     function canEnter(ack:unknown):ack is Ack {
       if(!isAck(ack))return false
@@ -97,7 +109,11 @@ export function attachQuickCricket(namespace:Namespace) {
       if(saved)matches.delete(id)
       return true
     }
-    socket.on('cricket:clock',(ack:unknown)=>{if(isAck(ack))ack({ok:true,now:Date.now()})})
+    socket.on('cricket:clock',(ack:unknown)=>{
+      if(!isAck(ack))return
+      ack({ok:true,now:Date.now()})
+      measureTravel()
+    })
     socket.on('cricket:create',(ack:unknown)=>{
       if(!canEnter(ack))return
       drop(id)
@@ -142,11 +158,12 @@ export function attachQuickCricket(namespace:Namespace) {
     socket.on('cricket:swing',(input:Request,ack:unknown)=>{
       if(!isAck(ack))return
       const saved=matches.get(id),now=Date.now(),round=saved?.round,ball=round?.delivery
+      const swingAt=now-travelMs
       if(!saved || !round || !ball || round.id!==input?.id || round.sequence!==input.sequence ||
-        round.phase!=='delivery' || round.batting!==seatOf(saved,id) || now<ball.release-80 || now>=ball.close)
+        round.phase!=='delivery' || round.batting!==seatOf(saved,id) || swingAt<ball.release-80 || swingAt>=ball.close)
         return ack({ok:false,error:'Swing while the ball is in flight.'})
       if(!validSwing(input.shot))return ack({ok:false,error:'Invalid swing.'})
-      saved.round=resolveBall(round,input.shot,now,now)
+      saved.round=resolveBall(round,input.shot,swingAt,now)
       schedule(saved);ack({ok:true})
     })
     socket.on('disconnect',()=>{

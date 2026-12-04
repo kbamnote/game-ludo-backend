@@ -5,13 +5,15 @@ import { runInNewContext } from 'node:vm'
 
 const lounge = readFileSync(new URL('../voice/lounge.js', import.meta.url), 'utf8')
 
-function joinMatch({ mic = true, members = [], storage = new Map() } = {}) {
+function joinMatch({ mic = true, members = [], storage = new Map(), arcade = false } = {}) {
   const elements = new Map()
   const handlers = new Map()
   let microphoneRequests = 0
   let audio
   let played = 0
   let disconnected = 0
+  let stopped = 0
+  const listeners = new Map()
   const playback = Promise.withResolvers()
   const socket = {
     connected: true,
@@ -20,10 +22,13 @@ function joinMatch({ mic = true, members = [], storage = new Map() } = {}) {
     connect() { handlers.get('connect')() },
     timeout() { return this },
     emit(event, payload, reply) {
-      if (event === 'enterMatch') reply(null, { code: 'match:test', matchId: 'test:1', members })
+      if (event === (arcade ? 'enterGameRoom' : 'enterMatch')) {
+        if (arcade) assert.equal(payload.room, 'cricket:test-room')
+        reply(null, { code: 'match:test', matchId: 'test:1', members })
+      }
     },
   }
-  const url = new URL('https://example.test/voice/#match=ticket&auto=1' + (mic ? '&mic=1' : ''))
+  const url = new URL('https://example.test/voice/#' + (arcade ? 'room=cricket:test-room' : 'match=ticket') + '&auto=1' + (mic ? '&mic=1' : ''))
   const page = { isSecureContext: true, addEventListener() {} }
   page.parent = page
   const element = () => ({
@@ -45,7 +50,7 @@ function joinMatch({ mic = true, members = [], storage = new Map() } = {}) {
     document: {
       hidden: false,
       documentElement: { classList: { add() {} } },
-      addEventListener() {},
+      addEventListener(event, listener) { listeners.set(event, listener) },
       createElement: element,
       getElementById(id) {
         if (!elements.has(id)) elements.set(id, element())
@@ -62,7 +67,7 @@ function joinMatch({ mic = true, members = [], storage = new Map() } = {}) {
       resume() { return playback.promise }
       createGain() { return { gain: {}, connect() {}, disconnect() { disconnected++ } } }
       createBuffer() { return { duration: 0.02, getChannelData: () => new Float32Array(480) } }
-      createBufferSource() { return { connect() {}, start() { played++ } } }
+      createBufferSource() { return { connect() {}, disconnect() {}, start() { played++ }, stop() { stopped++ } } }
     },
     io: () => socket,
   })
@@ -70,6 +75,8 @@ function joinMatch({ mic = true, members = [], storage = new Map() } = {}) {
     get microphoneRequests() { return microphoneRequests },
     get played() { return played },
     get disconnected() { return disconnected },
+    get stopped() { return stopped },
+    muteSpeaker: muted => listeners.get('voice-speaker')({ detail: muted }),
     sendAudio: id => handlers.get('audio')(id, new ArrayBuffer(960)),
     updateRoster: peers => handlers.get('roster')(peers),
     buttons: () => elements.get('playerAudioList').children.map(row => row.children[1]),
@@ -97,6 +104,22 @@ test('Friends listen-only connection never requests the microphone', async () =>
   await match.allowPlayback()
   assert.equal(match.microphoneRequests, 0)
   assert.equal(match.status(), 'Listening to match voice.')
+})
+
+test('arcade voice opens directly and speaker mute drops queued PCM', async () => {
+  const match = joinMatch({ arcade: true, mic: false })
+  await match.allowPlayback()
+  assert.equal(match.status(), 'Listening to match voice.')
+  match.sendAudio('a')
+  match.sendAudio('b')
+  assert.equal(match.played, 2)
+  match.muteSpeaker(true)
+  assert.equal(match.stopped, 2)
+  match.sendAudio('a')
+  assert.equal(match.played, 2)
+  match.muteSpeaker(false)
+  match.sendAudio('a')
+  assert.equal(match.played, 3)
 })
 
 test('muting a Friends player stops queued audio and survives reconnect without silencing others', async () => {

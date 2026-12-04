@@ -26,10 +26,12 @@ export function attachOnlineTurboRacer(namespace: Namespace) {
     return match.players[0].id === id ? 0 : 1
   }
 
-  function publish(id: string) {
+  function publish(id: string, transient = false) {
     const match = matches.get(id)
     const seat = match ? seatOf(match, id) : null
-    connected.get(id)?.emit('racer:state', {
+    const socket = connected.get(id)
+    const channel = transient ? socket?.volatile : socket
+    channel?.emit('racer:state', {
       queued: queue.has(id),
       roomCode: roomByPlayer.get(id) ?? null,
       match: match && seat !== null ? {
@@ -97,8 +99,8 @@ export function attachOnlineTurboRacer(namespace: Namespace) {
   namespace.on('connection', socket => {
     const player = socket.data.player as { id: string; name: string }
     const previous = connected.get(player.id)
-    if (previous && previous !== socket) previous.disconnect(true)
     connected.set(player.id, socket)
+    if (previous && previous !== socket) previous.disconnect(true)
 
     const current = matches.get(player.id)
     if (current) {
@@ -161,6 +163,9 @@ export function attachOnlineTurboRacer(namespace: Namespace) {
       if (!match || match.id !== payload?.id || match.result) return
       const seat = seatOf(match, player.id)
       const p = match.players[seat]
+      if (p.crashed) return
+      const oldLane = p.lane
+      const oldScore = p.score
       if (payload.lane === 0 || payload.lane === 1 || payload.lane === 2) p.lane = payload.lane
       if (typeof payload.score === 'number' && Number.isFinite(payload.score) && payload.score >= p.score) {
         p.score = Math.round(payload.score)
@@ -172,7 +177,8 @@ export function attachOnlineTurboRacer(namespace: Namespace) {
         const winner: Seat | null = a.score === b.score ? null : a.score > b.score ? 0 : 1
         finish(match, { winner, reason: 'score' })
       }
-      publishMatch(match)
+      if (p.crashed) publishMatch(match)
+      else if (p.lane !== oldLane || p.score !== oldScore) publish(match.players[seat === 0 ? 1 : 0].id, true)
     })
 
     socket.on('racer:leave', (matchId: unknown, reply: Reply) => {

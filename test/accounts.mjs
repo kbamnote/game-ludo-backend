@@ -70,7 +70,7 @@ test('social sign-in requires both the device key and the provider callback rece
     assert.equal(returnTarget, target)
     const params = new URL(url).searchParams
     assert.equal(params.get('redirect_uri'), 'https://accounts.example.test/auth/callback/' + provider)
-    assert.equal(params.get('scope'), provider === 'google' ? 'openid profile' : 'public_profile')
+    assert.equal(params.get('scope'), provider === 'google' ? 'openid profile' : 'public_profile,user_friends')
     if (provider === 'google') assert.equal(params.get('code_challenge_method'), 'S256')
     const state = params.get('state')
     assert.equal((await call('callback/' + provider + '?code=test&state=invalid')).status, 400)

@@ -28,6 +28,7 @@ let micRequest = 0
 let micStartupTimer
 const playAt = new Map()
 const playerOutputs = new Map()
+const playerSources = new Map()
 const playerSeats = new Map()
 const mutedSeats = new Set()
 const muteStorageKey = 'friends-voice-muted-players'
@@ -79,6 +80,7 @@ function leave(message = '') {
   stopMic()
   roomCode = ''
   if (socket) { socket.removeAllListeners(); socket.disconnect(); socket = null }
+  for (const id of playerSources.keys()) clearPlayerAudio(id)
   if (context) {
     context.onstatechange = null
     void context.close().catch(() => {})
@@ -90,8 +92,8 @@ function leave(message = '') {
   playerSeats.clear()
   mutedSeats.clear()
   matchId = ''
-  el('setup').hidden = Boolean(matchTicket)
-  el('matchSetup').hidden = !matchTicket || autoJoinMatch
+  el('setup').hidden = isEmbeddedChat
+  el('matchSetup').hidden = !isEmbeddedChat || autoJoinMatch
   el('lounge').hidden = true
   el('create').disabled = el('join').disabled = el('joinMatch').disabled = false
   notice(message)
@@ -99,6 +101,7 @@ function leave(message = '') {
 
 function roster(members) {
   const ids = new Set(members.map((member) => member.id))
+  for (const id of playerSources.keys()) if (!ids.has(id)) clearPlayerAudio(id)
   for (const id of playerOutputs.keys()) if (!ids.has(id)) clearPlayerAudio(id)
   for (const id of playAt.keys()) if (!ids.has(id)) playAt.delete(id)
   if (matchTicket) {
@@ -148,6 +151,15 @@ function roster(members) {
 }
 
 function clearPlayerAudio(id) {
+  const sources = playerSources.get(id)
+  if (sources) {
+    for (const source of sources) {
+      source.onended = null
+      source.stop()
+      source.disconnect()
+    }
+    playerSources.delete(id)
+  }
   playerOutputs.get(id)?.disconnect()
   playerOutputs.delete(id)
   playAt.delete(id)
@@ -177,7 +189,14 @@ function play(id, frame) {
     }
   }
   source.connect(destination)
-  source.onended = () => source.disconnect()
+  const sources = playerSources.get(id) ?? new Set()
+  playerSources.set(id, sources)
+  sources.add(source)
+  source.onended = () => {
+    source.disconnect()
+    sources.delete(source)
+    if (sources.size === 0 && playerSources.get(id) === sources) playerSources.delete(id)
+  }
   source.start(start)
   playAt.set(id, start + buffer.duration)
 }
@@ -191,7 +210,7 @@ function startPendingMicrophone() {
 function enter(create) {
   if (socket) return
   const code = codeField.value.trim().toUpperCase()
-  if (!matchTicket && !create && !/^[A-Z2-9]{8}$/.test(code)) return notice('Enter the eight-character code from your friend.')
+  if (!isEmbeddedChat && !create && !/^[A-Z2-9]{8}$/.test(code)) return notice('Enter the eight-character code from your friend.')
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) return notice('Voice needs a secure HTTPS connection and microphone support.')
   try {
     context = new AudioContext()
@@ -209,7 +228,7 @@ function enter(create) {
     context.onstatechange = updatePlayback
     updatePlayback()
     void context.resume().then(updatePlayback, updatePlayback)
-    socket = io('/voice', { transports: ['websocket'], reconnection: false, timeout: 10000, autoConnect: false })
+    socket = io('/voice', { transports: ['websocket', 'polling'], tryAllTransports: true, reconnection: false, timeout: 10000, autoConnect: false })
   } catch { return leave('Audio could not start on this device.') }
   const session = socket
   el('create').disabled = el('join').disabled = el('joinMatch').disabled = true
@@ -260,7 +279,10 @@ function setSpeakerMuted(muted) {
   if (!isEmbeddedChat || typeof muted !== 'boolean' || muted === speakerMuted) return
   speakerMuted = muted
   if (speaker) speaker.gain.value = muted ? 0 : 1
-  if (muted) playAt.clear()
+  if (muted) {
+    for (const id of playerSources.keys()) clearPlayerAudio(id)
+    playAt.clear()
+  }
 }
 
 document.addEventListener('voice-speaker', (event) => setSpeakerMuted(event.detail))
