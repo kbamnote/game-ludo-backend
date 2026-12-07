@@ -7,6 +7,7 @@ import { accountStore, InsufficientMatchCoins } from './accountStore.js'
 import { readMatchEntry, type MatchEntry, type MatchPot } from './matchEntry.js'
 import { Server, type Socket } from 'socket.io'
 import { privacyHtml } from './privacy.js'
+import { serveQualityConfig } from './qualityConfig.js'
 import { fitPortrait } from './fitPortrait.js'
 import { serveMetaPerson } from './metaperson.js'
 import { attachVoice, serveVoice } from './voice.js'
@@ -78,6 +79,7 @@ const http = createServer((req, res) => {
   if (path.startsWith('/auth/')) { void serveAccounts(req, res); return }
   if (path.startsWith('/avatars/metaperson/')) { void serveMetaPerson(req,res); return }
   if (path === '/avatars/fit') { void fitPortrait(req, res); return }
+  if (serveQualityConfig(path, req, res)) return
   if (serveVoice(path, res)) return
 
   // Railway and uptime pingers need a plain health endpoint.
@@ -614,6 +616,9 @@ setInterval(() => {
     if (!humansOf(room).some(member => member.connected)) continue
     void launchMatch(room, null).then(error => {
       if (!error) return
+      // A table that silently refuses to start looks exactly like a hung server
+      // from the outside, so say why. Once per fill window, not once a second.
+      console.warn(`[public table] ${room.code} did not start: ${error}`)
       // Give it another window rather than hammering the pot every second.
       room.fillBy = Date.now() + PUBLIC_FILL_MS
       publish(room)
