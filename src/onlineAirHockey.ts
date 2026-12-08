@@ -3,6 +3,7 @@ import type { Namespace, Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
 import { controlPoint, keepReplay, newAirFrame, other, stepAir, validPoint,
   type AirFrame, type Pair, type Point, type Replay, type Seat } from './airHockeyRules.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 
 type Reply = (value:{ok:boolean;error?:string})=>void
 type Player = {id:string;name:string}
@@ -17,9 +18,13 @@ export function attachOnlineAirHockey(namespace: Namespace) {
   const active = new Set<Match>()
   const lobbies = new Map<string,Lobby>()
   const rooms = new Map<string,Lobby>()
+  const botTimers = new Map<string, ReturnType<typeof setTimeout>>()
   let queued:Lobby|null = null
 
-  const getOnline = (match:Match):Pair<boolean> => [sockets.has(match.players[0].id),sockets.has(match.players[1].id)]
+  const getOnline = (match:Match):Pair<boolean> => [
+    isBotId(match.players[0].id) || sockets.has(match.players[0].id),
+    isBotId(match.players[1].id) || sockets.has(match.players[1].id),
+  ]
   function publish(id:string, transient=false) {
     const socket=sockets.get(id)
     if(!socket)return
@@ -33,13 +38,15 @@ export function attachOnlineAirHockey(namespace: Namespace) {
     })
   }
   function dropLobby(id:string) {
+    clearTimeout(botTimers.get(id))
+    botTimers.delete(id)
     const lobby=lobbies.get(id)
     if(!lobby)return
     lobbies.delete(id)
     if(lobby.code)rooms.delete(lobby.code)
     else if(queued===lobby)queued=null
   }
-  function inform(match:Match, transient=false) { match.players.forEach(p=>{if(matches.get(p.id)===match)publish(p.id,transient)}) }
+  function inform(match:Match, transient=false) { match.players.forEach(p=>{if(!isBotId(p.id) && matches.get(p.id)===match)publish(p.id,transient)}) }
   function finish(match:Match, winner:Seat, left:boolean) {
     if(match.winner!==null)return
     match.winner=winner;match.left=left;match.expired=Date.now()+300_000
@@ -68,6 +75,13 @@ export function attachOnlineAirHockey(namespace: Namespace) {
         if(!offline[0] && match.missingAt[0] && now-match.missingAt[0]>=grace)finish(match,1,true)
         else if(!offline[1] && match.missingAt[1] && now-match.missingAt[1]>=grace)finish(match,0,true)
         continue
+      }
+      for (const s of [0, 1] as const) {
+        if (!isBotId(match.players[s].id)) continue
+        const puck = match.frame.puck
+        const botHalf = s === 0 ? puck.z > 0 : puck.z < 0
+        const targetZ = botHalf ? puck.z : (s === 0 ? 1.55 : -1.55)
+        match.targets[s] = controlPoint({ x: puck.x * .9, z: targetZ }, s)
       }
       const previousHit=match.frame.hit
       for(let i=0;i<2;i++){
@@ -122,7 +136,15 @@ export function attachOnlineAirHockey(namespace: Namespace) {
       if(!enter(reply))return
       if(queued?.host.id===id)return reply({ok:true})
       if(queued && sockets.has(queued.host.id))start(queued.host,player)
-      else {dropLobby(id);queued={host:player,code:null};lobbies.set(id,queued);publish(id)}
+      else {
+        dropLobby(id);queued={host:player,code:null};lobbies.set(id,queued);publish(id)
+        const timer=setTimeout(()=>{
+          if(queued?.host.id!==id || !sockets.has(id))return
+          start(player,makeBot([player.name]))
+        },ONLINE_BOT_WAIT_MS)
+        timer.unref()
+        botTimers.set(id,timer)
+      }
       reply({ok:true})
     })
     socket.on('air:cancel',(reply:unknown)=>{

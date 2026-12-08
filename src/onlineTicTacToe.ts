@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import type { Namespace, Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 import { boardResult, emptyBoard, otherMark, type Board, type Mark } from './ticTacToeRules.js'
 
 type Player = { id: string; name: string }
@@ -20,6 +21,7 @@ type Match = {
 export function attachOnlineTicTacToe(namespace: Namespace) {
   const connected = new Map<string, Socket>()
   const queue = new Set<string>()
+  const botTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const rooms = new Map<string, Player>()
   const roomByPlayer = new Map<string, string>()
   const matches = new Map<string, Match>()
@@ -31,25 +33,64 @@ export function attachOnlineTicTacToe(namespace: Namespace) {
   function publish(id: string) {
     const match = matches.get(id)
     const mark = match && sideOf(match, id)
+    const rival = match && mark ? match.players[otherMark(mark)] : null
     connected.get(id)?.emit('ttt:state', {
       queued: queue.has(id), roomCode: roomByPlayer.get(id) ?? null,
-      match: match && mark ? {
+      match: match && mark && rival ? {
         id: match.id, mode: match.mode, mark, board: match.board, turn: match.turn, ply: match.ply, result: match.result,
         names: { X: match.players.X.name, O: match.players.O.name },
-        opponentConnected: connected.has(match.players[otherMark(mark)].id),
+        opponentConnected: isBotId(rival.id) || connected.has(rival.id),
+        opponentIsBot: isBotId(rival.id),
       } : null,
     })
   }
 
   function publishMatch(match: Match) {
-    for (const player of Object.values(match.players)) if (matches.get(player.id) === match) publish(player.id)
+    for (const player of Object.values(match.players)) {
+      if (!isBotId(player.id) && matches.get(player.id) === match) publish(player.id)
+    }
   }
 
   function clearLobby(id: string) {
     queue.delete(id)
+    clearTimeout(botTimers.get(id))
+    botTimers.delete(id)
     const code = roomByPlayer.get(id)
     if (code) rooms.delete(code)
     roomByPlayer.delete(id)
+  }
+
+  function pickBotSquare(board: Board, botMark: Mark): number | null {
+    const empty = board.map((v, i) => (v === null ? i : -1)).filter(i => i >= 0)
+    if (!empty.length) return null
+    for (const sq of empty) {
+      const test = [...board]; test[sq] = botMark
+      if (boardResult(test)?.winner === botMark) return sq
+    }
+    const opp = otherMark(botMark)
+    for (const sq of empty) {
+      const test = [...board]; test[sq] = opp
+      if (boardResult(test)?.winner === opp) return sq
+    }
+    if (board[4] === null && Math.random() < .85) return 4
+    const corners = [0, 2, 6, 8].filter(i => board[i] === null)
+    if (corners.length && Math.random() < .75) return corners[Math.floor(Math.random() * corners.length)]
+    return empty[Math.floor(Math.random() * empty.length)]
+  }
+
+  function scheduleBotMove(match: Match) {
+    if (match.result || !isBotId(match.players[match.turn].id)) return
+    setTimeout(() => {
+      if (match.result || !isBotId(match.players[match.turn].id)) return
+      const sq = pickBotSquare(match.board, match.turn)
+      if (sq === null) return
+      match.board[sq] = match.turn
+      match.ply++
+      const result = boardResult(match.board)
+      if (result) finish(match, { ...result, reason: result.winner ? 'line' : 'draw' })
+      else match.turn = otherMark(match.turn)
+      publishMatch(match)
+    }, 650).unref()
   }
 
   function start(mode: Match['mode'], x: Player, o: Player) {
@@ -62,6 +103,7 @@ export function attachOnlineTicTacToe(namespace: Namespace) {
     matches.set(x.id, match)
     matches.set(o.id, match)
     publishMatch(match)
+    scheduleBotMove(match)
   }
 
   function finish(match: Match, result: Result) {
@@ -139,6 +181,14 @@ export function attachOnlineTicTacToe(namespace: Namespace) {
       else {
         queue.add(id)
         publish(id)
+        const timer = setTimeout(() => {
+          if (!queue.has(id) || !connected.has(id)) return
+          const bot = makeBot([player.name])
+          if (Math.random() < .5) start('online', player, bot)
+          else start('online', bot, player)
+        }, ONLINE_BOT_WAIT_MS)
+        timer.unref()
+        botTimers.set(id, timer)
       }
       ack({ ok: true })
     })
@@ -157,7 +207,8 @@ export function attachOnlineTicTacToe(namespace: Namespace) {
       if (match.ply !== input.ply || match.turn !== sideOf(match, id)) {
         return ack({ ok: false, error: 'Wait for your turn.' })
       }
-      if (!connected.has(match.players[otherMark(match.turn)].id)) {
+      const rival = match.players[otherMark(match.turn)]
+      if (!isBotId(rival.id) && !connected.has(rival.id)) {
         return ack({ ok: false, error: 'Waiting for the other player to reconnect.' })
       }
       const cell = input.cell
@@ -170,6 +221,7 @@ export function attachOnlineTicTacToe(namespace: Namespace) {
       if (result) finish(match, { ...result, reason: result.winner ? 'line' : 'draw' })
       else match.turn = otherMark(match.turn)
       publishMatch(match)
+      scheduleBotMove(match)
       ack({ ok: true })
     })
 

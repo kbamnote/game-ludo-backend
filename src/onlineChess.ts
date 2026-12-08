@@ -3,6 +3,7 @@ import { Chess, type Color } from 'chess.js'
 import type { Namespace, Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
 import type { Account } from './accountStore.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 
 type Player = Pick<Account, 'id' | 'name'>
 type Result = { winner: Color | null; reason: 'checkmate' | 'draw' | 'resigned' | 'disconnect' | 'abandoned' }
@@ -24,22 +25,77 @@ const reconnectMs = 45_000
 export function attachOnlineChess(namespace: Namespace) {
   const connected = new Map<string, Socket>()
   const waiting = new Map<string, Player>()
+  const botTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const matches = new Map<string, Match>()
+
+  const PIECE_VALUE: Record<string, number> = { p: 100, n: 320, b: 330, r: 500, q: 900, k: 2000 }
+  const CENTER_SQUARES = new Set(['d4', 'e4', 'd5', 'e5'])
 
   const sideOf = (match: Match, id: string): Color => match.players.w.id === id ? 'w' : 'b'
   const emitState = (id: string) => {
     const match = matches.get(id)
+    const rival = match ? match.players[other(sideOf(match, id))] : null
     connected.get(id)?.emit('chess:state', {
       queued: waiting.has(id),
-      match: match ? {
+      match: match && rival ? {
         id: match.id, side: sideOf(match, id), moves: match.moves, result: match.result,
         white: match.players.w.name, black: match.players.b.name,
-        opponentConnected: connected.has(match.players[other(sideOf(match, id))].id),
+        opponentConnected: isBotId(rival.id) || connected.has(rival.id),
+        opponentIsBot: isBotId(rival.id),
       } : null,
     })
   }
   const publish = (match: Match) => {
-    for (const player of Object.values(match.players)) emitState(player.id)
+    for (const player of Object.values(match.players)) {
+      if (!isBotId(player.id)) emitState(player.id)
+    }
+  }
+  const clearWait = (id: string) => {
+    waiting.delete(id)
+    clearTimeout(botTimers.get(id))
+    botTimers.delete(id)
+  }
+  const pickChessMove = (chess: Chess) => {
+    const legal = chess.moves({ verbose: true })
+    if (!legal.length) return null
+    let best = legal[0]
+    let bestScore = -Infinity
+    for (const m of legal) {
+      let score = Math.random() * 18
+      if (m.captured) score += PIECE_VALUE[m.captured] ?? 100
+      if (m.promotion) score += PIECE_VALUE[m.promotion] ?? 300
+      if (CENTER_SQUARES.has(m.to)) score += 28
+      if (m.san.includes('#')) score += 10_000
+      else if (m.san.includes('+')) score += 45
+      if (score > bestScore) { bestScore = score; best = m }
+    }
+    return best
+  }
+  const scheduleBotMove = (match: Match) => {
+    const turn = match.chess.turn()
+    if (match.result || !isBotId(match.players[turn].id)) return
+    setTimeout(() => {
+      const activeTurn = match.chess.turn()
+      if (match.result || !isBotId(match.players[activeTurn].id)) return
+      const move = pickChessMove(match.chess)
+      if (!move) return
+      const played = match.chess.move({ from: move.from, to: move.to, promotion: move.promotion })
+      match.moves.push(played.lan)
+      if (match.chess.isCheckmate()) finish(match, { winner: activeTurn, reason: 'checkmate' })
+      else if (match.chess.isDraw()) finish(match, { winner: null, reason: 'draw' })
+      publish(match)
+    }, 850).unref()
+  }
+  const startMatch = (p1: Player, p2: Player) => {
+    clearWait(p1.id)
+    clearWait(p2.id)
+    const [white, black] = Math.random() < .5 ? [p1, p2] : [p2, p1]
+    const match: Match = { id: randomUUID(), players: { w: white, b: black }, chess: new Chess(),
+      moves: [], result: null, disconnects: {} }
+    matches.set(p1.id, match)
+    matches.set(p2.id, match)
+    publish(match)
+    scheduleBotMove(match)
   }
   const finish = (match: Match, result: Result) => {
     if (match.result) return
@@ -87,24 +143,24 @@ export function attachOnlineChess(namespace: Namespace) {
       matches.delete(player.id)
       const rival = [...waiting.values()].find(item => item.id !== player.id && connected.has(item.id))
       if (!rival) {
+        clearWait(player.id)
         waiting.set(player.id, player)
         emitState(player.id)
+        const timer = setTimeout(() => {
+          if (!waiting.has(player.id) || !connected.has(player.id)) return
+          startMatch(player, makeBot([player.name]))
+        }, ONLINE_BOT_WAIT_MS)
+        timer.unref()
+        botTimers.set(player.id, timer)
         return ack({ ok: true })
       }
-      waiting.delete(player.id)
-      waiting.delete(rival.id)
-      const [white, black] = Math.random() < .5 ? [player, rival] : [rival, player]
-      const match: Match = { id: randomUUID(), players: { w: white, b: black }, chess: new Chess(),
-        moves: [], result: null, disconnects: {} }
-      matches.set(player.id, match)
-      matches.set(rival.id, match)
-      publish(match)
+      startMatch(player, rival)
       ack({ ok: true })
     })
 
     socket.on('chess:cancel', (ack?: Reply) => {
       if (connected.get(player.id) !== socket) return
-      waiting.delete(player.id)
+      clearWait(player.id)
       emitState(player.id)
       if (typeof ack === 'function') ack({ ok: true })
     })
@@ -131,6 +187,7 @@ export function attachOnlineChess(namespace: Namespace) {
       if (match.chess.isCheckmate()) finish(match, { winner: sideOf(match, player.id), reason: 'checkmate' })
       else if (match.chess.isDraw()) finish(match, { winner: null, reason: 'draw' })
       publish(match)
+      scheduleBotMove(match)
       ack({ ok: true })
     })
 
@@ -148,7 +205,7 @@ export function attachOnlineChess(namespace: Namespace) {
     socket.on('disconnect', () => {
       if (connected.get(player.id) !== socket) return
       connected.delete(player.id)
-      waiting.delete(player.id)
+      clearWait(player.id)
       const match = matches.get(player.id)
       if (!match || match.result) return
       const side = sideOf(match, player.id)

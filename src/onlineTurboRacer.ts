@@ -1,6 +1,7 @@
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import type { Namespace, Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 
 type Seat = 0 | 1
 type Player = { id: string; name: string; lane: 0 | 1 | 2; score: number; crashed: boolean }
@@ -18,6 +19,7 @@ type Match = {
 export function attachOnlineTurboRacer(namespace: Namespace) {
   const connected = new Map<string, Socket>()
   const queue = new Set<string>()
+  const botTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const rooms = new Map<string, { id: string; name: string }>()
   const roomByPlayer = new Map<string, string>()
   const matches = new Map<string, Match>()
@@ -29,32 +31,64 @@ export function attachOnlineTurboRacer(namespace: Namespace) {
   function publish(id: string, transient = false) {
     const match = matches.get(id)
     const seat = match ? seatOf(match, id) : null
+    const rival = match && seat !== null ? match.players[seat === 0 ? 1 : 0] : null
     const socket = connected.get(id)
     const channel = transient ? socket?.volatile : socket
     channel?.emit('racer:state', {
       queued: queue.has(id),
       roomCode: roomByPlayer.get(id) ?? null,
-      match: match && seat !== null ? {
+      match: match && seat !== null && rival ? {
         id: match.id,
         mode: match.mode,
         seed: match.seed,
         seat,
         players: match.players.map(p => ({ name: p.name, lane: p.lane, score: p.score, crashed: p.crashed })),
         result: match.result,
-        opponentConnected: connected.has(match.players[seat === 0 ? 1 : 0].id),
+        opponentConnected: isBotId(rival.id) || connected.has(rival.id),
       } : null,
     })
   }
 
   function publishMatch(match: Match) {
-    for (const p of match.players) if (matches.get(p.id) === match) publish(p.id)
+    for (const p of match.players) if (!isBotId(p.id) && matches.get(p.id) === match) publish(p.id)
   }
 
   function clearLobby(id: string) {
     queue.delete(id)
+    clearTimeout(botTimers.get(id))
+    botTimers.delete(id)
     const code = roomByPlayer.get(id)
     if (code) rooms.delete(code)
     roomByPlayer.delete(id)
+  }
+
+  function runBotRacer(match: Match) {
+    const botSeat = match.players.findIndex(p => isBotId(p.id))
+    if (botSeat < 0) return
+    const humanSeat: Seat = botSeat === 0 ? 1 : 0
+    const bot = match.players[botSeat]
+    const interval = setInterval(() => {
+      if (match.result || bot.crashed || !matches.has(match.players[humanSeat].id)) {
+        clearInterval(interval)
+        return
+      }
+      if (Math.random() < .28) bot.lane = ([0, 1, 2] as const)[Math.floor(Math.random() * 3)]
+      bot.score += 12 + Math.floor(Math.random() * 14)
+      const human = match.players[humanSeat]
+      const shouldCrash = (human.crashed && bot.score > human.score + 40) || (bot.score > 480 && Math.random() < .08)
+      if (shouldCrash) {
+        bot.crashed = true
+        if (human.crashed) {
+          const [a, b] = match.players
+          finish(match, { winner: a.score === b.score ? null : a.score > b.score ? 0 : 1, reason: 'score' })
+        }
+        publishMatch(match)
+        clearInterval(interval)
+        return
+      }
+      publish(human.id, true)
+    }, 500)
+    interval.unref()
   }
 
   function start(mode: Match['mode'], p0: { id: string; name: string }, p1: { id: string; name: string }) {
@@ -74,6 +108,7 @@ export function attachOnlineTurboRacer(namespace: Namespace) {
     matches.set(p0.id, match)
     matches.set(p1.id, match)
     publishMatch(match)
+    runBotRacer(match)
   }
 
   function finish(match: Match, result: Result) {
@@ -149,6 +184,12 @@ export function attachOnlineTurboRacer(namespace: Namespace) {
       }
       queue.add(player.id)
       publish(player.id)
+      const timer = setTimeout(() => {
+        if (!queue.has(player.id) || !connected.has(player.id)) return
+        start('online', player, makeBot([player.name]))
+      }, ONLINE_BOT_WAIT_MS)
+      timer.unref()
+      botTimers.set(player.id, timer)
       reply({ ok: true })
     })
 

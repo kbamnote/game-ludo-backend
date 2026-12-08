@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { Namespace, Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
 import { playCarromShot, startCarrom, teamOf, validShot, type CarromGame, type Shot, type Team } from './carromRules.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 
 type Player = { id: string; name: string }
 type Reply = (reply: { ok: true } | { ok: false; error: string }) => void
@@ -18,6 +19,7 @@ export function attachOnlineCarrom(namespace: Namespace) {
   const privateRooms = new Map<string, Lobby>()
   const publicRooms = new Map<number, Lobby>()
   const waiting = new Map<string, Lobby>()
+  const botTimers = new Map<Lobby, ReturnType<typeof setTimeout>>()
   const matches = new Map<string, Match>()
 
   function publish(id: string) {
@@ -26,14 +28,46 @@ export function attachOnlineCarrom(namespace: Namespace) {
       lobby: room ? { code: room.code ?? null, size: room.size, names: room.players.map(p => p.name) } : null,
       match: match ? {
         id: match.id, game: match.game, replay: match.replay, seat: match.players.findIndex(p => p.id === id),
-        names: match.players.map(p => p.name), online: match.players.map(p => connections.has(p.id)),
+        names: match.players.map(p => p.name), online: match.players.map(p => isBotId(p.id) || connections.has(p.id)),
         settling: Math.max(0, match.readyAt - Date.now()), departed: match.departed,
       } : null,
     })
   }
 
   function broadcast(match: Match) {
-    match.players.forEach(p => { if (matches.get(p.id) === match) publish(p.id) })
+    match.players.forEach(p => { if (!isBotId(p.id) && matches.get(p.id) === match) publish(p.id) })
+  }
+
+  function scheduleBotShot(match: Match) {
+    if (match.departed || match.game.winner !== null) return
+    const turnPlayer = match.players[match.game.turn]
+    if (!turnPlayer || !isBotId(turnPlayer.id)) return
+    const shotNo = match.game.shotNumber
+    const delay = Math.max(0, match.readyAt - Date.now()) + 850
+    setTimeout(() => {
+      if (match.departed || match.game.winner !== null || match.game.shotNumber !== shotNo) return
+      const before = match.game
+      const positions = [0, .4, -.4, .85, -.85, 1.3, -1.3, 1.7, -1.7]
+      for (const position of positions) {
+        const angle = (Math.random() - .5) * .9
+        const power = .62 + Math.random() * .26
+        const candidate: Shot = { position, angle, power }
+        const result = validShot(candidate) ? playCarromShot(before, candidate, false) : null
+        if (!result) continue
+        match.game = result.next
+        match.replay = { before, shot: candidate }
+        match.readyAt = Date.now() + result.duration
+        broadcast(match)
+        setTimeout(() => {
+          if (match.game !== result.next) return
+          match.replay = null
+          broadcast(match)
+        }, result.duration).unref()
+        if (match.game.winner !== null) scheduleExpiry(match)
+        else scheduleBotShot(match)
+        return
+      }
+    }, delay).unref()
   }
 
   function drop(id: string) {
@@ -42,8 +76,12 @@ export function attachOnlineCarrom(namespace: Namespace) {
     waiting.delete(id)
     room.players = room.players.filter(p => p.id !== id)
     if (room.players.length) room.players.forEach(p => publish(p.id))
-    else if (room.code) privateRooms.delete(room.code)
-    else publicRooms.delete(room.size)
+    else {
+      clearTimeout(botTimers.get(room))
+      botTimers.delete(room)
+      if (room.code) privateRooms.delete(room.code)
+      else publicRooms.delete(room.size)
+    }
   }
 
   function sit(room: Lobby, player: Player) {
@@ -51,14 +89,35 @@ export function attachOnlineCarrom(namespace: Namespace) {
     waiting.set(player.id, room)
     if (room.players.length < room.size) {
       room.players.forEach(p => publish(p.id))
+      if (!room.code && !botTimers.has(room)) {
+        const timer = setTimeout(() => {
+          botTimers.delete(room)
+          if (!room.players.length || room.players.length >= room.size) return
+          if (publicRooms.get(room.size) !== room) return
+          while (room.players.length < room.size) {
+            room.players.push(makeBot(room.players.map(p => p.name)))
+          }
+          publicRooms.delete(room.size)
+          const match: Match = { id: randomUUID(), players: room.players, game: startCarrom(room.size),
+            replay: null, readyAt: 0, departed: null, timers: new Map() }
+          for (const p of room.players) { waiting.delete(p.id); matches.set(p.id, match) }
+          broadcast(match)
+          scheduleBotShot(match)
+        }, ONLINE_BOT_WAIT_MS)
+        timer.unref()
+        botTimers.set(room, timer)
+      }
       return
     }
+    clearTimeout(botTimers.get(room))
+    botTimers.delete(room)
     if (room.code) privateRooms.delete(room.code)
     else publicRooms.delete(room.size)
     const match: Match = { id: randomUUID(), players: room.players, game: startCarrom(room.size),
       replay: null, readyAt: 0, departed: null, timers: new Map() }
     for (const p of room.players) { waiting.delete(p.id); matches.set(p.id, match) }
     broadcast(match)
+    scheduleBotShot(match)
   }
 
   function scheduleExpiry(match: Match) {
@@ -152,7 +211,7 @@ export function attachOnlineCarrom(namespace: Namespace) {
       if (input.number !== before.shotNumber || match.players[before.turn].id !== id || Date.now() < match.readyAt) {
         return ack({ ok: false, error: 'Wait for your turn.' })
       }
-      if (match.players.some(p => !connections.has(p.id))) return ack({ ok: false, error: 'Waiting for players to reconnect.' })
+      if (match.players.some(p => !isBotId(p.id) && !connections.has(p.id))) return ack({ ok: false, error: 'Waiting for players to reconnect.' })
       const shot = input.shot
       if (!validShot(shot)) return ack({ ok: false, error: 'Invalid shot.' })
       const result = playCarromShot(before, shot, false)
@@ -167,6 +226,7 @@ export function attachOnlineCarrom(namespace: Namespace) {
         broadcast(match)
       }, result.duration).unref()
       if (match.game.winner !== null) scheduleExpiry(match)
+      else scheduleBotShot(match)
       ack({ ok: true })
     })
     socket.on('carrom:leave', (matchId: unknown, ack?: Reply) => {

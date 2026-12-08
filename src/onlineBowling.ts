@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { Namespace, Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
 import { newRound, isFrameCount, resolveDelivery, validShot, withdrawBowler, type BowlRound, type FrameCount } from './bowlingRules.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 
 type Reply = (value: { ok: boolean; error?: string }) => void
 type Bowler = { id: string; name: string }
@@ -14,6 +15,7 @@ export function attachOnlineBowling(namespace: Namespace) {
   const rooms = new Map<string, Lobby>()
   const queues = new Map<string, Lobby>()
   const waiting = new Map<string, Lobby>()
+  const botTimers = new Map<Lobby, ReturnType<typeof setTimeout>>()
   const matches = new Map<string, Match>()
   const queueKey = ({ size, length }: Lobby) => size + ':' + length
 
@@ -21,14 +23,16 @@ export function attachOnlineBowling(namespace: Namespace) {
     const lobby = waiting.get(id), match = matches.get(id)
     sockets.get(id)?.emit('bowl:state', {
       lobby: lobby ? { code: lobby.code, size: lobby.size, length: lobby.length, names: lobby.players.map(p => p.name) } : null,
-      match: match ? { round: match.round, seat: match.ids.indexOf(id), online: match.ids.map(i => sockets.has(i)),
+      match: match ? { round: match.round, seat: match.ids.indexOf(id), online: match.ids.map(i => isBotId(i) || sockets.has(i)),
         deadline: match.deadline, now: Date.now() } : null,
     })
   }
   function broadcast(match: Match) {
-    match.ids.forEach(id => { if (matches.get(id) === match) publish(id) })
+    match.ids.forEach(id => { if (!isBotId(id) && matches.get(id) === match) publish(id) })
   }
   function removeLobby(lobby: Lobby) {
+    clearTimeout(botTimers.get(lobby))
+    botTimers.delete(lobby)
     if (lobby.code) rooms.delete(lobby.code)
     else queues.delete(queueKey(lobby))
   }
@@ -48,6 +52,16 @@ export function attachOnlineBowling(namespace: Namespace) {
       match.timer = setTimeout(() => match.ids.forEach(id => {
         if (matches.get(id) === match) { matches.delete(id); publish(id) }
       }), 5 * 60_000).unref()
+    } else if (isBotId(match.ids[match.round.turn])) {
+      match.timer = setTimeout(() => {
+        match.round = resolveDelivery(match.round, {
+          x: (Math.random() - .5) * .24,
+          aim: (Math.random() - .5) * .16,
+          power: .78 + Math.random() * .18,
+          hook: (Math.random() - .5) * .22,
+        }, Date.now())
+        schedule(match)
+      }, Math.max(0, available - Date.now()) + 900).unref()
     } else {
       match.timer = setTimeout(() => {
         // A missed shot is scored as a gutter ball, so one away player cannot stall the game.
@@ -57,6 +71,13 @@ export function attachOnlineBowling(namespace: Namespace) {
     }
     broadcast(match)
   }
+  function startLobbyMatch(lobby: Lobby) {
+    removeLobby(lobby)
+    const match = { round: newRound(randomUUID(), lobby.players.map(p => p.name), lobby.length),
+      ids: lobby.players.map(p => p.id), deadline: 0 }
+    match.ids.forEach(id => { waiting.delete(id); matches.set(id, match) })
+    schedule(match)
+  }
   function enter(lobby: Lobby, bowler: Bowler, reply: Reply) {
     if (waiting.get(bowler.id) !== lobby) {
       drop(bowler.id)
@@ -64,12 +85,23 @@ export function attachOnlineBowling(namespace: Namespace) {
       lobby.players.push(bowler)
       waiting.set(bowler.id, lobby)
       if (lobby.players.length === lobby.size) {
-        removeLobby(lobby)
-        const match = { round: newRound(randomUUID(), lobby.players.map(p => p.name), lobby.length),
-          ids: lobby.players.map(p => p.id), deadline: 0 }
-        match.ids.forEach(id => { waiting.delete(id); matches.set(id, match) })
-        schedule(match)
-      } else lobby.players.forEach(p => publish(p.id))
+        startLobbyMatch(lobby)
+      } else {
+        lobby.players.forEach(p => publish(p.id))
+        if (!lobby.code && !botTimers.has(lobby)) {
+          const timer = setTimeout(() => {
+            botTimers.delete(lobby)
+            if (!lobby.players.length || lobby.players.length >= lobby.size) return
+            if (queues.get(queueKey(lobby)) !== lobby) return
+            while (lobby.players.length < lobby.size) {
+              lobby.players.push(makeBot(lobby.players.map(p => p.name)))
+            }
+            startLobbyMatch(lobby)
+          }, ONLINE_BOT_WAIT_MS)
+          timer.unref()
+          botTimers.set(lobby, timer)
+        }
+      }
     }
     reply({ ok: true })
   }

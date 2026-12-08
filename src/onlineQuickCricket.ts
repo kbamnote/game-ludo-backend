@@ -1,6 +1,7 @@
 import { randomBytes,randomUUID } from 'node:crypto'
 import type { Namespace,Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 import { abandonCricket,advanceCricket,botBowl,bowlBall,newCricketRound,other,resolveBall,validBowl,validSwing,
   type CricketRound,type Pair,type Seat } from './quickCricketRules.js'
 
@@ -17,16 +18,19 @@ export function attachQuickCricket(namespace:Namespace) {
   const matches=new Map<string,Match>()
   const rooms=new Map<string,Lobby>()
   const waiting=new Map<string,Lobby>()
+  const botTimers=new Map<string,ReturnType<typeof setTimeout>>()
   let queue:Lobby|null=null
 
   function publish(id:string){
     const room=waiting.get(id),match=matches.get(id)
     sockets.get(id)?.emit('cricket:state',{now:Date.now(),lobby:room?{code:room.code}:null,
-      match:match?{round:match.round,seat:seatOf(match,id),online:match.ids.map(member=>sockets.has(member))}:null})
+      match:match?{round:match.round,seat:seatOf(match,id),online:match.ids.map(member=>isBotId(member)||sockets.has(member))}:null})
   }
   function seatOf(match:Match,id:string):Seat { return match.ids[0]===id?0:1 }
-  function update(match:Match){match.ids.forEach(id=>{if(matches.get(id)===match)publish(id)})}
+  function update(match:Match){match.ids.forEach(id=>{if(!isBotId(id)&&matches.get(id)===match)publish(id)})}
   function drop(id:string){
+    clearTimeout(botTimers.get(id))
+    botTimers.delete(id)
     const lobby=waiting.get(id)
     if(!lobby)return
     waiting.delete(id)
@@ -41,6 +45,20 @@ export function attachQuickCricket(namespace:Namespace) {
       match.timer=setTimeout(()=>match.ids.forEach(id=>{
         if(matches.get(id)===match){matches.delete(id);publish(id)}
       }),300_000).unref()
+    } else if(round.phase==='bowl' && isBotId(match.ids[other(round.batting)])){
+      match.timer=setTimeout(()=>{
+        match.round=bowlBall(round,botBowl(round),Date.now())
+        schedule(match)
+      },850).unref()
+    } else if(round.phase==='delivery' && round.delivery && isBotId(match.ids[round.batting])){
+      const ball=round.delivery
+      const hitAt=Math.max(200,ball.contact-Date.now()+(Math.random()-.5)*140)
+      match.timer=setTimeout(()=>{
+        const now=Date.now()
+        const swing={aim:Math.max(-.9,Math.min(.9,ball.endX+(Math.random()-.5)*.32)),loft:Math.random()*.75}
+        match.round=resolveBall(round,validSwing(swing)?swing:null,now,now)
+        schedule(match)
+      },hitAt).unref()
     } else {
       match.timer=setTimeout(()=>{
         const now=Date.now()
@@ -132,7 +150,15 @@ export function attachQuickCricket(namespace:Namespace) {
       if(!canEnter(ack))return
       if(queue?.host.id===id)return ack({ok:true})
       if(queue && sockets.has(queue.host.id))start(queue.host,player)
-      else {drop(id);queue={host:player,code:null};waiting.set(id,queue);publish(id)}
+      else {
+        drop(id);queue={host:player,code:null};waiting.set(id,queue);publish(id)
+        const timer=setTimeout(()=>{
+          if(queue?.host.id!==id || !sockets.has(id))return
+          start(player,makeBot([player.name]))
+        },ONLINE_BOT_WAIT_MS)
+        timer.unref()
+        botTimers.set(id,timer)
+      }
       ack({ok:true})
     })
     socket.on('cricket:cancel',(ack:unknown)=>{

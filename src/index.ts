@@ -62,7 +62,9 @@ const reactions = new Set(['knife', 'heart', 'cactus', 'orange', 'snowball', 'du
 const quickEmojis = new Set(['😂', '🔥', '👏', '😮', '😭', '😡', '🎉', '👍'])
 const reactionAvailableAt = new WeakMap<Room, number>()
 const soundAvailableAt = new WeakMap<Room, number>()
-const MATCH_SOUND_COUNT = 18
+const MATCH_SOUND_COUNT = 30
+const DANCE_SOUND_IDS = new Set([11, 20, 21, 22])
+const INTERNAL_SOUND_IDS = new Set([19])
 // Let the Friends dice finish rolling before the only legal move is played.
 const FORCED_MOVE_DELAY_MS = 1030
 const ROLL_LEAD_MS = 220
@@ -545,20 +547,34 @@ io.on('connection', (socket) => {
     reply({ ok: true })
   })
 
-  socket.on('match:sound', (payload: { clip?: unknown }, reply?: (r: unknown) => void) => {
+  socket.on('match:sound', (payload: { clip?: unknown; allPlayers?: unknown; targetSeat?: unknown }, reply?: (r: unknown) => void) => {
     if (typeof reply !== 'function') return
     const room = roomOfSocket(socket.id)
     const sender = room?.members.find(member => member.socketId === socket.id && member.connected && member.seat !== null)
     if (room?.phase !== 'playing' || !sender) return reply({ ok: false, error: 'Join a match to play a sound.' })
     const clip = payload?.clip
-    if (typeof clip !== 'number' || !Number.isInteger(clip) || clip < 1 || clip > MATCH_SOUND_COUNT) {
+    if (typeof clip !== 'number' || !Number.isInteger(clip) || clip < 1 || clip > MATCH_SOUND_COUNT || INTERNAL_SOUND_IDS.has(clip)) {
       return reply({ ok: false, error: 'That sound is unavailable.' })
     }
+    const allPlayers = Boolean(payload?.allPlayers)
+    const rawTarget = payload?.targetSeat
+    const targetSeat = !allPlayers && (rawTarget === 0 || rawTarget === 1 || rawTarget === 2 || rawTarget === 3)
+      && room.match?.seats.includes(rawTarget)
+      ? rawTarget
+      : undefined
     const now = Date.now()
     if (now < (soundAvailableAt.get(room) ?? 0)) return reply({ ok: false, error: 'Give the sound a moment before playing another.' })
-    soundAvailableAt.set(room, now + (clip === 11 ? SOUND_LEAD_MS + 6100 : 900))
+    soundAvailableAt.set(room, now + (DANCE_SOUND_IDS.has(clip) ? SOUND_LEAD_MS + 6100 : 900))
     if (sender.seat !== null) trackMatchActivity(room, sender.seat, 'match.sound', 'Clip ' + clip)
-    io.to(room.code).emit('match:sound', { roomCode: room.code, clip, serverNow: now, startsAt: now + SOUND_LEAD_MS })
+    io.to(room.code).emit('match:sound', {
+      roomCode: room.code,
+      clip,
+      from: sender.seat,
+      allPlayers,
+      ...(targetSeat !== undefined ? { targetSeat } : {}),
+      serverNow: now,
+      startsAt: now + SOUND_LEAD_MS,
+    })
     reply({ ok: true })
   })
 

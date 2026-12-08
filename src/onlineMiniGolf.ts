@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto'
 import type { Namespace, Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
 import { HOLES, HOLE_MS, LIMIT, rollPutt, validPutt, type Point, type Putt } from './miniGolfRules.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 
 type Reply = (reply: { ok: true } | { ok: false; error: string }) => void
 type Player = { id: string; name: string }
@@ -20,6 +21,7 @@ export function attachOnlineMiniGolf(namespace: Namespace) {
   const rooms = new Map<string, Lobby>()
   const queues = new Map<number, Lobby>()
   const waiting = new Map<string, Lobby>()
+  const botTimers = new Map<Lobby, ReturnType<typeof setTimeout>>()
   const matches = new Map<string, Match>()
 
   function publish(id: string) {
@@ -32,14 +34,14 @@ export function attachOnlineMiniGolf(namespace: Namespace) {
         phase: match.phase, deadline: match.deadline, now,
         players: match.players.map((p, seat) => ({
           seat, name: p.name, point: p.point, strokes: p.strokes, sunk: p.sunk, withdrawn: p.withdrawn,
-          online: sockets.has(p.id), readyAt: p.readyAt, last: p.last,
+          online: isBotId(p.id) || sockets.has(p.id), readyAt: p.readyAt, last: p.last,
         })),
       } : null,
     })
   }
 
   function broadcast(match: Match) {
-    for (const p of match.players) if (matches.get(p.id) === match) publish(p.id)
+    for (const p of match.players) if (!isBotId(p.id) && matches.get(p.id) === match) publish(p.id)
   }
 
   function drop(id: string) {
@@ -48,6 +50,8 @@ export function attachOnlineMiniGolf(namespace: Namespace) {
     waiting.delete(id)
     lobby.players = lobby.players.filter(p => p.id !== id)
     if (!lobby.players.length) {
+      clearTimeout(botTimers.get(lobby))
+      botTimers.delete(lobby)
       if (lobby.code) rooms.delete(lobby.code)
       else queues.delete(lobby.size)
     } else lobby.players.forEach(p => publish(p.id))
@@ -55,6 +59,37 @@ export function attachOnlineMiniGolf(namespace: Namespace) {
 
   function done(match: Match, p: RoundPlayer) {
     return p.withdrawn || p.sunk || p.strokes[match.hole] >= LIMIT
+  }
+
+  function scheduleBotPutt(match: Match, p: RoundPlayer, holeIndex: number) {
+    if (!isBotId(p.id) || match.phase !== 'playing' || match.hole !== holeIndex || done(match, p)) return
+    const wait = Math.max(0, p.readyAt - Date.now()) + 1200 + Math.floor(Math.random() * 900)
+    setTimeout(() => {
+      if (match.phase !== 'playing' || match.hole !== holeIndex || done(match, p)) return
+      const hole = HOLES[holeIndex]
+      const dx = hole.cup.x - p.point.x
+      const dz = hole.cup.z - p.point.z
+      const dist = Math.hypot(dx, dz) || 1
+      const scale = Math.min(.92, Math.max(.22, dist / 9.5))
+      const jitter = (Math.random() - .5) * .16
+      const candidate: Putt = {
+        x: Math.max(-1, Math.min(1, (dx / dist) * scale + jitter)),
+        z: Math.max(-1, Math.min(1, (dz / dist) * scale - jitter)),
+      }
+      const putt: Putt = validPutt(candidate) ? candidate : { x: 0, z: -.45 }
+      const now = Date.now()
+      const roll = rollPutt(hole, p.point, putt, now, false)
+      p.last = { from: p.point, putt, at: now, duration: roll.duration, result: roll.result }
+      p.point = roll.end
+      p.strokes[holeIndex] += 1
+      p.sunk = roll.result === 'cup'
+      p.readyAt = now + roll.duration
+      if (match.players.every(member => done(match, member))) showScores(match)
+      else {
+        broadcast(match)
+        scheduleBotPutt(match, p, holeIndex)
+      }
+    }, wait).unref()
   }
 
   function showScores(match: Match) {
@@ -85,15 +120,12 @@ export function attachOnlineMiniGolf(namespace: Namespace) {
     }
     match.timer = setTimeout(() => showScores(match), HOLE_MS).unref()
     broadcast(match)
+    for (const p of match.players) if (isBotId(p.id)) scheduleBotPutt(match, p, hole)
   }
 
-  function seat(lobby: Lobby, player: Player) {
-    lobby.players.push(player)
-    waiting.set(player.id, lobby)
-    if (lobby.players.length < lobby.size) {
-      lobby.players.forEach(p => publish(p.id))
-      return
-    }
+  function startLobbyMatch(lobby: Lobby) {
+    clearTimeout(botTimers.get(lobby))
+    botTimers.delete(lobby)
     if (lobby.code) rooms.delete(lobby.code)
     else queues.delete(lobby.size)
     const match: Match = {
@@ -102,6 +134,29 @@ export function attachOnlineMiniGolf(namespace: Namespace) {
     }
     for (const p of match.players) { waiting.delete(p.id); matches.set(p.id, match) }
     startHole(match, 0)
+  }
+
+  function seat(lobby: Lobby, player: Player) {
+    lobby.players.push(player)
+    waiting.set(player.id, lobby)
+    if (lobby.players.length < lobby.size) {
+      lobby.players.forEach(p => publish(p.id))
+      if (!lobby.code && !botTimers.has(lobby)) {
+        const timer = setTimeout(() => {
+          botTimers.delete(lobby)
+          if (!lobby.players.length || lobby.players.length >= lobby.size) return
+          if (queues.get(lobby.size) !== lobby) return
+          while (lobby.players.length < lobby.size) {
+            lobby.players.push(makeBot(lobby.players.map(p => p.name)))
+          }
+          startLobbyMatch(lobby)
+        }, ONLINE_BOT_WAIT_MS)
+        timer.unref()
+        botTimers.set(lobby, timer)
+      }
+      return
+    }
+    startLobbyMatch(lobby)
   }
 
   namespace.use(async (socket, next) => {

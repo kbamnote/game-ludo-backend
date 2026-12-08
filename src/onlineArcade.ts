@@ -1,6 +1,7 @@
 import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import type { Namespace, Socket } from 'socket.io'
 import { authenticatedAccount } from './accounts.js'
+import { isBotId, makeBot, ONLINE_BOT_WAIT_MS } from './onlineBot.js'
 
 export type ArcadeGameId =
   | 'coin-flip'
@@ -56,9 +57,12 @@ export function attachOnlineArcade(namespace: Namespace) {
   const connected = new Map<string, Socket>()
   const queueByGame = new Map<ArcadeGameId, Set<string>>()
   const queuedGameByPlayer = new Map<string, ArcadeGameId>()
+  const botTimers = new Map<string, ReturnType<typeof setTimeout>>()
   const rooms = new Map<string, { game: ArcadeGameId; host: { id: string; name: string } }>()
   const roomByPlayer = new Map<string, string>()
   const matches = new Map<string, Match>()
+
+  const PENALTY_ZONES = ['top-left', 'top-center', 'top-right', 'bottom-left', 'bottom-center', 'bottom-right'] as const
 
   function seatOf(match: Match, id: string): Seat {
     return match.players[0].id === id ? 0 : 1
@@ -84,13 +88,13 @@ export function attachOnlineArcade(namespace: Namespace) {
         locked: Boolean(match.pendingLocks[seat]),
         players: match.players.map(p => ({ name: p.name, score: p.score, over: p.over })),
         result: match.result,
-        opponentConnected: connected.has(match.players[seat === 0 ? 1 : 0].id),
+        opponentConnected: isBotId(match.players[seat === 0 ? 1 : 0].id) || connected.has(match.players[seat === 0 ? 1 : 0].id),
       } : null,
     })
   }
 
   function publishMatch(match: Match) {
-    for (const p of match.players) if (matches.get(p.id) === match) publish(p.id)
+    for (const p of match.players) if (!isBotId(p.id) && matches.get(p.id) === match) publish(p.id)
   }
 
   function emitMatchEvent(match: Match, event: Record<string, unknown>) {
@@ -102,7 +106,7 @@ export function attachOnlineArcade(namespace: Namespace) {
       if (match.recentEvents.length > 24) match.recentEvents.shift()
     }
     for (const p of match.players) {
-      if (matches.get(p.id) === match) connected.get(p.id)?.emit('arcade:event', envelope)
+      if (!isBotId(p.id) && matches.get(p.id) === match) connected.get(p.id)?.emit('arcade:event', envelope)
     }
   }
 
@@ -110,9 +114,149 @@ export function attachOnlineArcade(namespace: Namespace) {
     const g = queuedGameByPlayer.get(id)
     if (g) queueByGame.get(g)?.delete(id)
     queuedGameByPlayer.delete(id)
+    clearTimeout(botTimers.get(id))
+    botTimers.delete(id)
     const code = roomByPlayer.get(id)
     if (code) rooms.delete(code)
     roomByPlayer.delete(id)
+  }
+
+  function scheduleArcadeBot(match: Match) {
+    const botSeat = match.players.findIndex(p => isBotId(p.id)) as Seat | -1
+    if (botSeat === -1 || match.result) return
+    const other: Seat = botSeat === 0 ? 1 : 0
+
+    if (match.game === 'penalty-kick') {
+      if (match.pendingLocks[botSeat]) return
+      setTimeout(() => {
+        if (match.result || match.pendingLocks[botSeat]) return
+        match.pendingLocks[botSeat] = {
+          zone: PENALTY_ZONES[randomInt(PENALTY_ZONES.length)],
+          style: 'normal',
+        }
+        const kickerSeat = (match.round % 2) as Seat
+        const keeperSeat = (kickerSeat === 0 ? 1 : 0) as Seat
+        const kick = match.pendingLocks[kickerSeat]
+        const dive = match.pendingLocks[keeperSeat]
+        if (kick && dive) {
+          const saved = kick.zone === dive.zone
+          if (!saved) match.players[kickerSeat].score += 1
+          match.round += 1
+          match.pendingLocks = {}
+          emitMatchEvent(match, { type: 'resolve', kick: kick.zone, dive: dive.zone, style: kick.style ?? 'normal', saved, kickerSeat })
+          if (match.round >= 6 && match.players[0].score !== match.players[1].score) {
+            finish(match, { winner: match.players[0].score > match.players[1].score ? 0 : 1, reason: 'score' })
+          }
+        }
+        publishMatch(match)
+        if (!match.result) scheduleArcadeBot(match)
+      }, 750).unref()
+      return
+    }
+
+    if (match.turn !== botSeat) return
+    if (match.game === 'coin-flip' || match.game === 'ziga-tower' || match.game === 'basketball' || match.game === 'cannon-siege' || match.game === 'bomb-tag') {
+      setTimeout(() => {
+        if (match.result || match.turn !== botSeat) return
+        if (match.game === 'coin-flip') {
+          const pick = randomInt(2) === 0 ? 'heads' : 'tails'
+          const outcome = randomInt(2) === 0 ? 'heads' : 'tails'
+          const winnerSeat: Seat = outcome === pick ? botSeat : other
+          match.players[winnerSeat].score += 1
+          match.round += 1
+          match.turn = other
+          emitMatchEvent(match, { type: 'flip', pick, outcome, caller: botSeat, winnerSeat })
+          if (match.round >= 5) {
+            const [a, b] = match.players
+            finish(match, { winner: a.score === b.score ? null : a.score > b.score ? 0 : 1, reason: 'score' })
+          }
+        } else if (match.game === 'ziga-tower') {
+          const collapse = Math.random() < Math.min(.28, .04 + match.players[botSeat].score * .025)
+          if (collapse) {
+            match.players[botSeat].over = true
+            finish(match, { winner: other, reason: 'collapse' })
+          } else {
+            match.players[botSeat].score += 1
+            match.turn = other
+          }
+          emitMatchEvent(match, { type: 'pull', collapse, by: botSeat })
+        } else if (match.game === 'basketball') {
+          const pts = [0, 2, 2, 3][randomInt(4)]
+          match.players[botSeat].score += pts
+          match.round += 1
+          match.turn = other
+          emitMatchEvent(match, { type: 'shot', points: pts, by: botSeat })
+          if (match.round >= 10) {
+            const [a, b] = match.players
+            finish(match, { winner: a.score === b.score ? null : a.score > b.score ? 0 : 1, reason: 'score' })
+          }
+        } else if (match.game === 'cannon-siege') {
+          const dmg = 15 + randomInt(16)
+          match.players[botSeat].score = Math.min(100, match.players[botSeat].score + dmg)
+          match.round += 1
+          match.turn = other
+          emitMatchEvent(match, { type: 'fire', damage: dmg, by: botSeat })
+          if (match.players[botSeat].score >= 100) finish(match, { winner: botSeat, reason: 'score' })
+        } else if (match.game === 'bomb-tag') {
+          if (Math.random() < .18) {
+            match.players[other].score += 1
+            match.round += 1
+            match.turn = other
+            emitMatchEvent(match, { type: 'boom', victim: botSeat })
+            if (match.players[other].score >= 2 || match.round >= 3) {
+              const [a, b] = match.players
+              finish(match, { winner: a.score === b.score ? null : a.score > b.score ? 0 : 1, reason: 'score' })
+            }
+          } else {
+            match.turn = other
+            emitMatchEvent(match, { type: 'pass', by: botSeat, fuseLeft: 2 + randomInt(4) })
+          }
+        }
+        publishMatch(match)
+        scheduleArcadeBot(match)
+      }, 950).unref()
+    }
+  }
+
+  function startBotInterval(match: Match) {
+    const botSeat = match.players.findIndex(p => isBotId(p.id)) as Seat | -1
+    if (botSeat === -1) return
+    const other: Seat = botSeat === 0 ? 1 : 0
+    if (match.game !== 'stack-tower' && match.game !== 'knife-hit' && match.game !== 'gravity-flip'
+      && match.game !== 'tank-battle' && match.game !== 'card-duel') return
+
+    const timer = setInterval(() => {
+      if (match.result || !matches.has(match.players[other].id)) {
+        clearInterval(timer)
+        return
+      }
+      const bot = match.players[botSeat]
+      const human = match.players[other]
+      if (match.game === 'stack-tower' || match.game === 'knife-hit' || match.game === 'gravity-flip') {
+        if (bot.over) return
+        bot.score += match.game === 'gravity-flip' ? 4 + randomInt(5) : 1 + randomInt(2)
+        if ((human.over && bot.score > human.score + 2) || (bot.score > 14 && Math.random() < .14)) {
+          bot.over = true
+        }
+        if (human.over && bot.over) {
+          const [a, b] = match.players
+          finish(match, { winner: a.score === b.score ? null : a.score > b.score ? 0 : 1, reason: 'score' })
+        }
+        publishMatch(match)
+      } else if (match.game === 'tank-battle') {
+        emitMatchEvent(match, { type: 'fire', by: botSeat, angle: (Math.random() - .5) * .6 })
+        if (Math.random() < .45) {
+          const dmg = 20
+          bot.score = Math.min(100, bot.score + dmg)
+          emitMatchEvent(match, { type: 'hit', by: botSeat, damage: dmg })
+          if (bot.score >= 100) finish(match, { winner: botSeat, reason: 'score' })
+          publishMatch(match)
+        }
+      } else if (match.game === 'card-duel') {
+        emitMatchEvent(match, { type: 'play', by: botSeat })
+      }
+    }, 1250)
+    timer.unref()
   }
 
   function start(game: ArcadeGameId, mode: Match['mode'], p0: { id: string; name: string }, p1: { id: string; name: string }) {
@@ -141,6 +285,8 @@ export function attachOnlineArcade(namespace: Namespace) {
     matches.set(p0.id, match)
     matches.set(p1.id, match)
     publishMatch(match)
+    scheduleArcadeBot(match)
+    startBotInterval(match)
   }
 
   function finish(match: Match, result: Result) {
@@ -232,6 +378,12 @@ export function attachOnlineArcade(namespace: Namespace) {
       queue.add(player.id)
       queuedGameByPlayer.set(player.id, game)
       publish(player.id)
+      const timer = setTimeout(() => {
+        if (queuedGameByPlayer.get(player.id) !== game || !connected.has(player.id)) return
+        start(game, 'online', player, makeBot([player.name]))
+      }, ONLINE_BOT_WAIT_MS)
+      timer.unref()
+      botTimers.set(player.id, timer)
       reply({ ok: true })
     })
 
@@ -262,6 +414,7 @@ export function attachOnlineArcade(namespace: Namespace) {
           finish(match, { winner: a.score === b.score ? null : a.score > b.score ? 0 : 1, reason: 'score' })
         }
         publishMatch(match)
+        scheduleArcadeBot(match)
         return reply?.({ ok: true })
       }
 
@@ -291,6 +444,7 @@ export function attachOnlineArcade(namespace: Namespace) {
         }
         emitMatchEvent(match, { ...action, by: seat })
         publishMatch(match)
+        scheduleArcadeBot(match)
         return reply?.({ ok: true })
       }
 
@@ -306,6 +460,7 @@ export function attachOnlineArcade(namespace: Namespace) {
           finish(match, { winner: a.score === b.score ? null : a.score > b.score ? 0 : 1, reason: 'score' })
         }
         publishMatch(match)
+        scheduleArcadeBot(match)
         return reply?.({ ok: true })
       }
 
@@ -332,6 +487,7 @@ export function attachOnlineArcade(namespace: Namespace) {
           }
         }
         publishMatch(match)
+        scheduleArcadeBot(match)
         return reply?.({ ok: true })
       }
 
@@ -346,6 +502,7 @@ export function attachOnlineArcade(namespace: Namespace) {
           finish(match, { winner: seat, reason: 'score' })
         }
         publishMatch(match)
+        scheduleArcadeBot(match)
         return reply?.({ ok: true })
       }
 
@@ -366,6 +523,7 @@ export function attachOnlineArcade(namespace: Namespace) {
           emitMatchEvent(match, { type: 'pass', by: seat, fuseLeft: action.fuseLeft })
         }
         publishMatch(match)
+        scheduleArcadeBot(match)
         return reply?.({ ok: true })
       }
 
