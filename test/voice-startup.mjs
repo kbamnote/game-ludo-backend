@@ -14,11 +14,14 @@ function joinMatch({ mic = true, members = [], storage = new Map(), arcade = fal
   let disconnected = 0
   let stopped = 0
   const listeners = new Map()
+  const statusEvents = []
   const playback = Promise.withResolvers()
   const socket = {
     connected: true,
     id: 'self',
     on(event, callback) { handlers.set(event, callback) },
+    removeAllListeners() { handlers.clear() },
+    disconnect() { this.connected = false },
     connect() { handlers.get('connect')() },
     timeout() { return this },
     emit(event, payload, reply) {
@@ -29,7 +32,8 @@ function joinMatch({ mic = true, members = [], storage = new Map(), arcade = fal
     },
   }
   const url = new URL('https://example.test/voice/#' + (arcade ? 'room=cricket:test-room' : 'match=ticket') + '&auto=1' + (mic ? '&mic=1' : ''))
-  const page = { isSecureContext: true, addEventListener() {} }
+  const page = { isSecureContext: true, addEventListener() {},
+    ReactNativeWebView: { postMessage: value => statusEvents.push(JSON.parse(value)) } }
   page.parent = page
   const element = () => ({
     value: '', attributes: {}, children: [],
@@ -39,6 +43,7 @@ function joinMatch({ mic = true, members = [], storage = new Map(), arcade = fal
   })
   runInNewContext(lounge, {
     ArrayBuffer,
+    clearTimeout,
     URL,
     URLSearchParams,
     location: url,
@@ -65,6 +70,7 @@ function joinMatch({ mic = true, members = [], storage = new Map(), arcade = fal
       currentTime = 0
       constructor() { audio = this }
       resume() { return playback.promise }
+      close() { return Promise.resolve() }
       createGain() { return { gain: {}, connect() {}, disconnect() { disconnected++ } } }
       createBuffer() { return { duration: 0.02, getChannelData: () => new Float32Array(480) } }
       createBufferSource() { return { connect() {}, disconnect() {}, start() { played++ }, stop() { stopped++ } } }
@@ -81,6 +87,8 @@ function joinMatch({ mic = true, members = [], storage = new Map(), arcade = fal
     updateRoster: peers => handlers.get('roster')(peers),
     buttons: () => elements.get('playerAudioList').children.map(row => row.children[1]),
     status: () => elements.get('status').textContent,
+    lastStatus: () => statusEvents.at(-1),
+    dropConnection: () => handlers.get('disconnect')(),
     async allowPlayback() {
       audio.state = 'running'
       audio.onstatechange()
@@ -122,7 +130,7 @@ test('arcade voice opens directly and speaker mute drops queued PCM', async () =
   assert.equal(match.played, 3)
 })
 
-test('muting a Friends player stops queued audio and survives reconnect without silencing others', async () => {
+test('blocking a Friends player stops queued audio and survives reconnect without silencing others', async () => {
   const members = [
     { id: 'self', seat: 0, name: 'Me' },
     { id: 'a', seat: 1, name: 'Player A' },
@@ -145,10 +153,21 @@ test('muting a Friends player stops queued audio and survives reconnect without 
   assert.equal(match.played, 2)
   const reopened = joinMatch({ mic: false, members: peers, storage })
   await reopened.allowPlayback()
-  assert.equal(reopened.buttons()[0].textContent, 'Unmute')
+  assert.equal(reopened.buttons()[0].textContent, 'Unblock')
   reopened.sendAudio('new-a')
   assert.equal(reopened.played, 0)
   reopened.buttons()[0].onclick()
   reopened.sendAudio('new-a')
   assert.equal(reopened.played, 1)
+})
+
+test('an embedded voice drop asks the host for a fresh connection and preserves microphone intent', async () => {
+  for (const mic of [true, false]) {
+    const match = joinMatch({ mic })
+    await match.allowPlayback()
+    match.dropConnection()
+    assert.equal(match.lastStatus().reconnect, true)
+    assert.equal(match.lastStatus().micWanted, mic)
+    assert.equal(match.lastStatus().joined, false)
+  }
 })

@@ -20,9 +20,10 @@ import { attachOnlineAirHockey } from './onlineAirHockey.js'
 import { attachQuickCricket } from './onlineQuickCricket.js'
 import { attachOnlineTurboRacer } from './onlineTurboRacer.js'
 import { attachOnlineArcade } from './onlineArcade.js'
-import type { Seat } from './rules.js'
+import { HOME_STEP, type Seat } from './rules.js'
 import { randomWeapon } from './weapons.js'
-import { readGame } from './games.js'
+import { readGame, rulesFor, walkMs } from './games.js'
+import { computerEffect } from './ludoComputer.js'
 import {
   allRooms,
   activeRoomFor,
@@ -62,6 +63,7 @@ const reactions = new Set(['knife', 'heart', 'cactus', 'orange', 'snowball', 'du
 const quickEmojis = new Set(['😂', '🔥', '👏', '😮', '😭', '😡', '🎉', '👍'])
 const reactionAvailableAt = new WeakMap<Room, number>()
 const soundAvailableAt = new WeakMap<Room, number>()
+const computerEffects = new WeakMap<Room, { busyUntil: number; nextAt: number; pending: boolean }>()
 const MATCH_SOUND_COUNT = 30
 const DANCE_SOUND_IDS = new Set([11, 20, 21, 22])
 const INTERNAL_SOUND_IDS = new Set([19])
@@ -69,7 +71,7 @@ const INTERNAL_SOUND_IDS = new Set([19])
 const FORCED_MOVE_DELAY_MS = 1030
 const ROLL_LEAD_MS = 220
 const SOUND_LEAD_MS = 500
-const REACTION_LEAD_MS = 2000
+const REACTION_LEAD_MS = 350
 
 const http = createServer((req, res) => {
   const path = (req.url ?? '').split('?')[0]
@@ -189,18 +191,43 @@ function hasOtherLiveMatch(socket: Socket, target?: Room) {
 
 const liveMatchMessage = 'You already have a live match. Resume it from Home.'
 
+function emitReaction(room: Room, from: Seat, to: Seat, kind: string, tokenId?: unknown) {
+  const now = Date.now()
+  if (now < (reactionAvailableAt.get(room) ?? 0)) return false
+  reactionAvailableAt.set(room, now + REACTION_LEAD_MS + (kind === 'bomb' ? 4900 : 2850))
+  trackMatchActivity(room, from, 'match.reaction', kind)
+  io.to(room.code).emit('match:reaction', { roomCode: room.code, kind, from, to, tokenId,
+    serverNow: now, startsAt: now + REACTION_LEAD_MS })
+  return true
+}
+
+function emitEmoji(room: Room, from: Seat, to: Seat, emoji: string) {
+  trackMatchActivity(room, from, 'match.emoji', emoji)
+  io.to(room.code).emit('match:emoji', { roomCode: room.code, emoji, from, to })
+}
+
+function emitMatchSound(room: Room, from: Seat, clip: number, allPlayers = false, targetSeat?: Seat) {
+  const now = Date.now()
+  if (now < (soundAvailableAt.get(room) ?? 0)) return false
+  soundAvailableAt.set(room, now + (DANCE_SOUND_IDS.has(clip) ? SOUND_LEAD_MS + 6100 : 900))
+  trackMatchActivity(room, from, 'match.sound', 'Clip ' + clip)
+  io.to(room.code).emit('match:sound', { roomCode: room.code, clip, from, allPlayers,
+    ...(targetSeat !== undefined ? { targetSeat } : {}), serverNow: now, startsAt: now + SOUND_LEAD_MS })
+  return true
+}
+
 /** Runs a roll and tells the room, then lets bots/timeouts continue. */
 function performRoll(room: Room, seat: Seat, manual = true) {
   const result = doRoll(room, seat, manual)
   if ('error' in result) return result
   trackMatchActivity(room, seat, 'match.roll', String(result.die))
   const serverNow = Date.now()
+  const roll = { startsAt: serverNow + ROLL_LEAD_MS, seat, die: result.die }
+  if (room.match) room.match.lastRoll = roll
   io.to(room.code).emit('match:rolled', {
     roomCode: room.code,
     serverNow,
-    startsAt: serverNow + ROLL_LEAD_MS,
-    seat,
-    die: result.die,
+    ...roll,
     movableTokenIds: result.moves.map((m) => m.tokenId),
     passed: result.passed,
   })
@@ -208,16 +235,18 @@ function performRoll(room: Room, seat: Seat, manual = true) {
   if (result.moves.length === 1 && room.match) {
     const match = room.match
     const moves = result.moves
+    const variation = room.publicTable && room.game === 'ludo' && isBotSeat(room, seat) ? Math.floor(Math.random() * 280) : 0
     setTimeout(() => {
       if (room.match === match && match.phase === 'await-move' && match.moves === moves) {
         performMove(room, seat, moves[0].tokenId, isBotSeat(room, seat) ? randomWeapon() : undefined)
       }
-    }, FORCED_MOVE_DELAY_MS).unref()
+    }, FORCED_MOVE_DELAY_MS + variation).unref()
   }
   return result
 }
 
 function performMove(room: Room, seat: Seat, tokenId: string, weapon?: unknown) {
+  const before = room.match?.tokens
   const result = doMove(room, seat, tokenId, weapon)
   if ('error' in result) return result
   trackMatchActivity(room, seat, 'match.move', result.path.length + ' steps' +
@@ -233,7 +262,52 @@ function performMove(room: Room, seat: Seat, tokenId: string, weapon?: unknown) 
   })
   settleResults(room)
   publish(room)
+  if (before && room.publicTable && room.game === 'ludo' && room.phase === 'playing') {
+    queueComputerEffect(room, seat, before, result)
+  }
   return result
+}
+
+function queueComputerEffect(room: Room, seat: Seat, tokens: NonNullable<Room['match']>['tokens'],
+  move: Exclude<ReturnType<typeof doMove>, { error: string }>) {
+  const match = room.match!
+  if (!room.members.some(member => member.bot)) return
+  const now = Date.now()
+  let timing = computerEffects.get(room)
+  if (!timing) { timing = { busyUntil: 0, nextAt: 0, pending: false }; computerEffects.set(room, timing) }
+  const walk = walkMs(move.path.length)
+  const to = move.path.at(-1)
+  const from = tokens.find(token => token.id === move.tokenId)?.progress
+  if (from === undefined || to === undefined) return
+  const cinematic = rulesFor('ludo').presentationMs({ ...move, finishes: to === HOME_STEP }, move.weapon, walk)
+  if (cinematic) timing.busyUntil = Math.max(timing.busyUntil, now + walk + cinematic, match.coronationUntil)
+  if (timing.pending || now < timing.nextAt || now < match.coronationUntil) return
+  const mover = room.members.find(member => member.seat === seat)
+  const alive = (candidate: Seat) => !match.eliminated.includes(candidate) && !match.ranking.includes(candidate)
+  const listeners = humansOf(room).filter(member => member.connected && member.seat !== null && alive(member.seat))
+  if (!listeners.length) return
+  const victimSeats = tokens.filter(token => move.captures.includes(token.id)).map(token => token.seat)
+  const opponent = (move.captures.length ? listeners.find(member => victimSeats.includes(member.seat!)) :
+    listeners.find(member => member.seat !== seat && (room.variant !== 'teams' || member.seat! % 2 !== seat % 2)))?.seat ?? undefined
+  const computerVictim = !mover?.bot && listeners.some(member => member.seat === seat)
+    ? victimSeats.find(candidate => alive(candidate) && isBotSeat(room, candidate)) : undefined
+  const effect = computerEffect({ mover: seat, tokens, captures: move.captures, from, to,
+    name: mover?.bot ? mover.name : undefined, opponent, computerVictim, teams: room.variant === 'teams' })
+  if (!effect) return
+  timing.pending = true
+  setTimeout(() => {
+    timing.pending = false
+    const at = Date.now()
+    if (room.phase !== 'playing' || room.match !== match || getRoom(room.code) !== room || !alive(effect.from) ||
+      at < timing.busyUntil || at < (soundAvailableAt.get(room) ?? 0) || at < (reactionAvailableAt.get(room) ?? 0)) return
+    const connected = humansOf(room).some(member => member.connected && member.seat !== null && alive(member.seat) &&
+      (!('to' in effect) || member.seat === effect.to))
+    if (!connected) return
+    if ('clip' in effect) emitMatchSound(room, effect.from, effect.clip)
+    else if ('kind' in effect) emitReaction(room, effect.from, effect.to, effect.kind)
+    else emitEmoji(room, effect.from, effect.to, effect.emoji)
+    timing.nextAt = at + 28_000
+  }, Math.max(walk + 320, timing.busyUntil - now + 320)).unref()
 }
 
 function settleResults(room: Room) {
@@ -522,13 +596,9 @@ io.on('connection', (socket) => {
     if (tokenId !== undefined && !room.match.tokens.some(token => token.id === tokenId && token.seat === payload.to)) {
       return reply({ ok: false, error: 'Choose a pawn belonging to that player.' })
     }
-    const now = Date.now()
-    if (now < (reactionAvailableAt.get(room) ?? 0)) return reply({ ok: false, error: 'Wait for the current reaction to finish.' })
-    // Reserve the room for the launch delay plus the visual effect.
-    reactionAvailableAt.set(room, now + (payload.kind === 'bomb' ? 6900 : 4850))
-    trackMatchActivity(room, sender.seat, 'match.reaction', payload.kind)
-    io.to(room.code).emit('match:reaction', { roomCode: room.code, kind: payload.kind, from: sender.seat,
-      to: payload.to, tokenId, serverNow: now, startsAt: now + REACTION_LEAD_MS })
+    if (!emitReaction(room, sender.seat, payload.to as Seat, payload.kind, tokenId)) {
+      return reply({ ok: false, error: 'Wait for the current reaction to finish.' })
+    }
     reply({ ok: true })
   })
 
@@ -542,8 +612,7 @@ io.on('connection', (socket) => {
       member => member.seat !== null && member.connected && member.seat === payload.to && member.seat !== sender.seat
         && !room.match?.eliminated.includes(member.seat),
     )) return reply({ ok: false, error: 'Choose a connected player and an emoji.' })
-    trackMatchActivity(room, sender.seat, 'match.emoji', payload.emoji)
-    io.to(room.code).emit('match:emoji', { roomCode: room.code, emoji: payload.emoji, from: sender.seat, to: payload.to })
+    emitEmoji(room, sender.seat, payload.to as Seat, payload.emoji)
     reply({ ok: true })
   })
 
@@ -551,7 +620,7 @@ io.on('connection', (socket) => {
     if (typeof reply !== 'function') return
     const room = roomOfSocket(socket.id)
     const sender = room?.members.find(member => member.socketId === socket.id && member.connected && member.seat !== null)
-    if (room?.phase !== 'playing' || !sender) return reply({ ok: false, error: 'Join a match to play a sound.' })
+    if (room?.phase !== 'playing' || sender?.seat == null) return reply({ ok: false, error: 'Join a match to play a sound.' })
     const clip = payload?.clip
     if (typeof clip !== 'number' || !Number.isInteger(clip) || clip < 1 || clip > MATCH_SOUND_COUNT || INTERNAL_SOUND_IDS.has(clip)) {
       return reply({ ok: false, error: 'That sound is unavailable.' })
@@ -562,19 +631,9 @@ io.on('connection', (socket) => {
       && room.match?.seats.includes(rawTarget)
       ? rawTarget
       : undefined
-    const now = Date.now()
-    if (now < (soundAvailableAt.get(room) ?? 0)) return reply({ ok: false, error: 'Give the sound a moment before playing another.' })
-    soundAvailableAt.set(room, now + (DANCE_SOUND_IDS.has(clip) ? SOUND_LEAD_MS + 6100 : 900))
-    if (sender.seat !== null) trackMatchActivity(room, sender.seat, 'match.sound', 'Clip ' + clip)
-    io.to(room.code).emit('match:sound', {
-      roomCode: room.code,
-      clip,
-      from: sender.seat,
-      allPlayers,
-      ...(targetSeat !== undefined ? { targetSeat } : {}),
-      serverNow: now,
-      startsAt: now + SOUND_LEAD_MS,
-    })
+    if (!emitMatchSound(room, sender.seat, clip, allPlayers, targetSeat)) {
+      return reply({ ok: false, error: 'Give the sound a moment before playing another.' })
+    }
     reply({ ok: true })
   })
 

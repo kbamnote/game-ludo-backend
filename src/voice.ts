@@ -1,8 +1,10 @@
-import { randomBytes, randomInt } from 'node:crypto'
+import { randomBytes, randomInt, randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import type { ServerResponse } from 'node:http'
 import type { Server } from 'socket.io'
 import { getRoom, roomOfSocket } from './room.js'
+import { accountStore } from './accountStore.js'
+import { trackedMatch } from './adminTracking.js'
 
 const files = [
   ['/voice/', 'index.html', 'text/html; charset=utf-8'],
@@ -40,6 +42,7 @@ export function attachVoice(io: Server) {
   const tickets = new Map<string, { socketId: string; roomCode: string }>()
   const matchSessions = new Map<string, () => void>()
   const gameSocketsByVoice = new Map<string, string>()
+  const voiceReports = new WeakMap<NonNullable<ReturnType<typeof getRoom>>, Set<string>>()
   const voiceMatch = (id: string) => {
     const room = roomOfSocket(id)
     const member = room?.members.find(member => member.socketId === id && member.connected && member.seat !== null)
@@ -154,6 +157,30 @@ export function attachVoice(io: Server) {
       if (!member || typeof muted !== 'boolean' || member.muted === muted) return
       member.muted = muted
       roster()
+    })
+    socket.on('reportPlayer', async (targetSeat, reply) => {
+      if (typeof reply !== 'function') return
+      const match = gameSocketId ? voiceMatch(gameSocketId) : undefined
+      const target = match?.room.members.find(member => member.seat === targetSeat && !member.bot)
+      if (!match || !target || target.playerId === match.member.playerId) {
+        return reply({ ok: false, error: 'Choose another player in this match.' })
+      }
+      const key = `${match.seat}:${targetSeat}`
+      let submitted = voiceReports.get(match.room)
+      if (!submitted) { submitted = new Set(); voiceReports.set(match.room, submitted) }
+      if (submitted.has(key)) return reply({ ok: false, error: 'You have already reported this player in this match.' })
+      submitted.add(key)
+      try {
+        const { admin } = await accountStore()
+        await admin.saveActivity([{
+          id: randomUUID(), at: Date.now(), kind: 'voice.report', matchId: trackedMatch(match.room)?.id,
+          accountId: target.playerId, name: target.name, detail: `Room ${match.room.code} · Reporter ${match.member.playerId}`,
+        }])
+        reply({ ok: true })
+      } catch {
+        submitted.delete(key)
+        reply({ ok: false, error: 'The report could not be saved. Try again.' })
+      }
     })
     socket.on('audio', (frame: unknown) => {
       const member = rooms.get(code)?.get(socket.id)

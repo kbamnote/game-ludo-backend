@@ -94,6 +94,7 @@ try {
       assert.deepEqual(host,guest)
       assert.equal(host.roomCode,snapshot.code)
       if(body.to!==undefined)assert.equal(host.to,rival)
+      if(event==='match:reaction')assert.equal(host.startsAt-host.serverNow,350)
       if(host.startsAt!==undefined)assert.ok(host.startsAt>=host.serverNow)
     }
   }],

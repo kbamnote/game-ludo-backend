@@ -147,7 +147,7 @@ test('Friends pauses the next turn for the hoist and gold throne shot, and keeps
   let now = Date.now()
   t.mock.method(Date, 'now', () => now)
   const match = startMatch(room)
-  for (const [seat, duration] of [[0, 12_500], [1, 8_600]]) {
+  for (const [seat, duration] of [[0, 12_500], [1, 9_400]]) {
     const tokens = match.tokens.filter(token => token.seat === seat)
     tokens.forEach(token => { token.progress = HOME_STEP })
     tokens[0].progress--

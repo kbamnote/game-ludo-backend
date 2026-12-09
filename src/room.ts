@@ -2,6 +2,7 @@ import type { MatchEntry } from './matchEntry.js'
 import { rulesFor, SNAKES_VICTORY_MS, walkMs, type AnyMove, type GameId } from './games.js'
 import type { Ride } from './snakes.js'
 import { DEFAULT_WEAPON, isRanged, readWeapon, type Weapon } from './weapons.js'
+import { chooseComputerMove, COMPUTER_PROFILES, computerProfile } from './ludoComputer.js'
 import {
   applyMove,
   createTokens,
@@ -23,7 +24,7 @@ export const FRIENDS_INTRO_MS = 4500
 export const MAX_MISSED_ROLLS = 5
 // Keep in sync with the mobile coronation presentation.
 const FIRST_CORONATION_MS = 12_500
-const SECOND_CORONATION_MS = 8_600
+const SECOND_CORONATION_MS = 9_400
 // Keep in sync with HELICOPTER_MS in the mobile game/moveTiming.ts.
 const HELICOPTER_MS = 6600
 // Keep in sync with MELEE_MS and SUPER_MS in the mobile game/moveTiming.ts.
@@ -107,6 +108,7 @@ export interface MatchState {
   tokens: Token[]
   current: Seat
   die: number | null
+  lastRoll?: { seat: Seat; die: number; startsAt: number }
   phase: MatchPhase
   moves: AnyMove[]
   consecutiveSixes: number
@@ -161,6 +163,7 @@ export interface RoomSnapshot {
     tokens: Token[]
     current: Seat
     die: number | null
+    lastRoll?: MatchState['lastRoll']
     phase: MatchPhase
     movableTokenIds: string[]
     ranking: Seat[]
@@ -273,11 +276,14 @@ export function humansOf(room: Room): Member[] {
 /** Fill the remaining seats with server-controlled players. */
 export function fillWithBots(room: Room) {
   const taken = new Set(room.members.map(member => member.seat))
-  const used = new Set(room.members.map(member => member.name))
+  const used = new Set(room.members.map(member => member.name.toLowerCase()))
+  const indianNames = room.publicTable && room.game === 'ludo'
+  const offset = Number(room.code) % COMPUTER_PROFILES.length
+  const names = indianNames ? [...COMPUTER_PROFILES.slice(offset), ...COMPUTER_PROFILES.slice(0, offset)].map(profile => profile.name) : BOT_NAMES
   for (const seat of seatOrderFor(room)) {
     if (room.members.length >= room.size || taken.has(seat)) continue
-    const name = BOT_NAMES.find(candidate => !used.has(candidate)) ?? 'Bot ' + (seat + 1)
-    used.add(name)
+    const name = names.find(candidate => !used.has(candidate.toLowerCase())) ?? 'Bot ' + (seat + 1)
+    used.add(name.toLowerCase())
     taken.add(seat)
     room.members.push({
       playerId: 'bot:' + room.code + ':' + seat,
@@ -540,7 +546,8 @@ export function doMove(room: Room, seat: Seat, tokenId: string, weapon?: unknown
  * thinking; a person gets the full clock.
  */
 function turnClock(room: Room) {
-  return isBotSeat(room, room.match?.current ?? null) ? BOT_THINK_MS : TURN_MS
+  if (!isBotSeat(room, room.match?.current ?? null)) return TURN_MS
+  return BOT_THINK_MS + (room.publicTable && room.game === 'ludo' ? Math.floor(Math.random() * 500) : 0)
 }
 
 function advance(room: Room) {
@@ -597,6 +604,8 @@ export function missRoll(room: Room) {
 export function autoPick(room: Room): string | null {
   const m = room.match
   if (!m || m.phase !== 'await-move' || m.moves.length === 0) return null
+  const computer = room.publicTable && room.game === 'ludo' && room.members.find(member => member.bot && member.seat === m.current)
+  if (computer) return chooseComputerMove(m.tokens, m.current, m.moves as Move[], computerProfile(computer.name).style, room.variant === 'teams')
   // Prefer a capture, then the furthest advance — never a random no-op.
   const best = [...m.moves].sort((a, b) => {
     if (room.game === 'snakes') return (b.to - b.from) - (a.to - a.from)
@@ -639,6 +648,7 @@ export function snapshot(room: Room, includeCharacters = false): RoomSnapshot {
           tokens: room.match.tokens,
           current: room.match.current,
           die: room.match.die,
+          lastRoll: room.match.lastRoll,
           phase: room.match.phase,
           movableTokenIds: room.match.moves.map((mv) => mv.tokenId),
           ranking: room.match.ranking,

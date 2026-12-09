@@ -10,6 +10,7 @@ const isEmbeddedChat = Boolean(matchTicket || gameRoomKey)
 const autoJoinMatch = isEmbeddedChat && params.get('auto') === '1'
 const autoStartMic = autoJoinMatch && params.get('mic') === '1'
 let startMatchMic = autoStartMic
+let micWanted = autoStartMic
 nameField.value = params.get('name')?.slice(0, 16) || 'Player'
 if (isEmbeddedChat) {
   document.documentElement.classList.add('match-chat')
@@ -31,6 +32,7 @@ const playerOutputs = new Map()
 const playerSources = new Map()
 const playerSeats = new Map()
 const mutedSeats = new Set()
+const reportedSeats = new Set()
 const muteStorageKey = 'friends-voice-muted-players'
 let matchId = ''
 
@@ -43,13 +45,15 @@ const hostOrigin = (() => {
   return ''
 })()
 
-function notice(message) {
+function notice(message, reconnect = false) {
   el('status').textContent = message
   if (!message) return
   const payload = {
     voiceStatus: message,
     joined: Boolean(roomCode),
     live: Boolean(stream),
+    micWanted,
+    reconnect,
     audio: context ? context.state : 'none',
   }
   try { window.ReactNativeWebView?.postMessage(JSON.stringify(payload)) }
@@ -76,7 +80,7 @@ function stopMic() {
   el('mic').disabled = false
 }
 
-function leave(message = '') {
+function leave(message = '', reconnect = false) {
   stopMic()
   roomCode = ''
   if (socket) { socket.removeAllListeners(); socket.disconnect(); socket = null }
@@ -96,7 +100,7 @@ function leave(message = '') {
   el('matchSetup').hidden = !isEmbeddedChat || autoJoinMatch
   el('lounge').hidden = true
   el('create').disabled = el('join').disabled = el('joinMatch').disabled = false
-  notice(message)
+  notice(message, reconnect)
 }
 
 function roster(members) {
@@ -117,10 +121,10 @@ function roster(members) {
       const button = document.createElement('button')
       button.type = 'button'
       button.className = 'secondary'
-      button.setAttribute('aria-label', 'Mute voice for ' + name.textContent)
       const update = () => {
         const muted = mutedSeats.has(member.seat)
-        button.textContent = muted ? 'Unmute' : 'Mute'
+        button.textContent = muted ? 'Unblock' : 'Block'
+        button.setAttribute('aria-label', (muted ? 'Unblock' : 'Block') + ' voice for ' + name.textContent)
         button.setAttribute('aria-pressed', String(muted))
       }
       button.onclick = () => {
@@ -136,7 +140,24 @@ function roster(members) {
         update()
       }
       update()
-      row.append(name, button)
+      const report = document.createElement('button')
+      report.type = 'button'
+      report.className = 'secondary'
+      report.textContent = reportedSeats.has(member.seat) ? 'Reported' : 'Report'
+      report.disabled = reportedSeats.has(member.seat)
+      report.setAttribute('aria-label', 'Report voice for ' + name.textContent)
+      report.onclick = () => {
+        if (!socket?.connected || !window.confirm('Report ' + member.name + ' for voice chat behavior?')) return
+        report.disabled = true
+        socket.timeout(5000).emit('reportPlayer', member.seat, (error, result) => {
+          if (result?.ok) {
+            reportedSeats.add(member.seat)
+            report.textContent = 'Reported'
+          } else report.disabled = false
+          notice(result?.ok ? 'Voice report sent.' : result?.error || (error ? 'Voice report timed out.' : 'Voice report could not be sent.'))
+        })
+      }
+      row.append(name, button, report)
       return row
     }))
     return
@@ -233,10 +254,10 @@ function enter(create) {
   const session = socket
   el('create').disabled = el('join').disabled = el('joinMatch').disabled = true
   notice('Connecting to the voice room…')
-  session.on('connect_error', () => leave('Could not reach the Ludo voice server. Try again.'))
+  session.on('connect_error', () => leave('Could not reach the Ludo voice server.', isEmbeddedChat))
   session.on('disconnect', () => leave(isEmbeddedChat
-    ? 'Voice disconnected. Close and reopen Voice chat to reconnect.'
-    : 'Voice disconnected. You can rejoin with your room code.'))
+    ? 'Voice disconnected.'
+    : 'Voice disconnected. You can rejoin with your room code.', isEmbeddedChat))
   session.on('roster', roster)
   session.on('audio', play)
   session.on('connect', () => {
@@ -248,7 +269,7 @@ function enter(create) {
       : { create, code, name: nameField.value }
     session.timeout(8000).emit(event, payload, (error, reply) => {
       if (session !== socket) return
-      if (error || !reply?.code) return leave(reply?.error || 'The voice server did not respond.')
+      if (error || !reply?.code) return leave(reply?.error || 'The voice server did not respond.', isEmbeddedChat)
       roomCode = reply.code
       if (matchTicket && typeof reply.matchId === 'string') {
         matchId = reply.matchId
@@ -265,7 +286,7 @@ function enter(create) {
       el('matchSetup').hidden = true
       el('lounge').hidden = false
       roster(reply.members)
-      el('mic').hidden = autoJoinMatch && !autoStartMic
+      el('mic').hidden = false
       if (!startPendingMicrophone()) {
         notice(context.state !== 'running' ? 'Tap Resume sound to start voice audio.'
           : autoJoinMatch ? 'Listening to match voice.' : 'Microphone muted. Unmute when you want to speak.')
@@ -293,7 +314,8 @@ window.addEventListener('message', (event) => {
 async function toggleMic() {
   if (!socket?.connected || !roomCode || !context) return
   startMatchMic = false
-  if (stream) { stopMic(); return notice('Microphone muted.') }
+  if (stream) { micWanted = false; stopMic(); return notice('Microphone muted.') }
+  micWanted = true
   const request = ++micRequest
   const audio = context
   el('mic').disabled = true
@@ -316,6 +338,7 @@ async function toggleMic() {
     let receiving = false
     micStartupTimer = setTimeout(() => {
       if (request !== micRequest || receiving) return
+      micWanted = false
       stopMic()
       notice(audio.state === 'running' ? 'The microphone sent no audio. Tap Unmute microphone to retry.'
         : 'Tap Resume sound to start voice audio.')
@@ -335,9 +358,10 @@ async function toggleMic() {
     input.connect(capture)
     // The worklet writes no output samples. Connecting keeps its render clock active.
     capture.connect(audio.destination)
-    media.getAudioTracks()[0].onended = () => { stopMic(); notice('Microphone disconnected.') }
+    media.getAudioTracks()[0].onended = () => { micWanted = false; stopMic(); notice('Microphone disconnected.') }
   } catch (error) {
     if (request !== micRequest) return
+    micWanted = false
     stopMic()
     notice(error.name === 'NotAllowedError' ? 'Microphone permission was denied. You can still listen.' : 'Could not start the microphone. Check your audio device and try again.')
   } finally {
@@ -372,6 +396,7 @@ el('invite').onclick = async () => {
 }
 function pauseVoice() {
   startMatchMic = false
+  micWanted = false
   if (!roomCode) return
   stopMic()
   notice('Microphone muted while you were away.')
