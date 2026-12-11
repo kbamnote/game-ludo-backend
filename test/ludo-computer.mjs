@@ -38,6 +38,9 @@ test('the bold computer takes a risky capture and the careful computer takes cov
 test('computer social events respond to game moments and use the right seats', () => {
   const move = { mover: 2, tokens: [], captures: [], from: 40, to: 46, name: 'Kavya', opponent: 0, teams: false }
   assert.deepEqual(computerEffect({ ...move, to: HOME_STEP }, () => 0), { from: 2, clip: 20 })
+  const draws = [0, .83]
+  const alternate = computerEffect({ ...move, to: HOME_STEP }, () => draws.shift())
+  assert.deepEqual(alternate, { from: 2, clip: 21 })
   assert.deepEqual(computerEffect({ ...move, captures: ['pawn'] }, () => 0), { from: 2, to: 0, kind: 'duck' })
   assert.deepEqual(computerEffect({ ...move, name: undefined, captures: ['pawn'], computerVictim: 1 }, () => .3),
     { from: 1, to: 2, emoji: '😮' })

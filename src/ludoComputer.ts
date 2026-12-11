@@ -56,7 +56,10 @@ export function computerEffect({ mover, tokens, captures, from, to, name, oppone
   opponent?: Seat; computerVictim?: Seat; teams: boolean
 }, random = Math.random): ComputerEffect | null {
   if (name !== undefined && to === HOME_STEP && random() < .6) {
-    return { from: mover, clip: computerProfile(name).dance }
+    const favourite = computerProfile(name).dance
+    const alternatives = [11, 20, 21, 22].filter(clip => clip !== favourite)
+    const choice = random()
+    return { from: mover, clip: choice < .65 ? favourite : alternatives[Math.min(2, Math.floor((choice - .65) / .35 * 3))] }
   }
   if (name !== undefined && opponent !== undefined && captures.length && random() < .55) {
     return random() < .35 ? { from: mover, to: opponent, kind: 'duck' } : { from: mover, to: opponent, emoji: '😂' }
