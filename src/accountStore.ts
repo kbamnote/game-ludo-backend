@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { MongoClient, MongoServerError } from 'mongodb'
 import type { MatchPot } from './matchEntry.js'
 import { mongoAdmin, sqliteAdmin, type Activity, type AdminStore } from './adminStore.js'
+import { emptyWalletRewards, resolveWalletAction, WalletRuleError, type WalletAction, type WalletReceipt, type WalletRewards } from './wallet.js'
 
 export type Provider = 'google' | 'facebook'
 export type Account = { id: string; provider: Provider | 'guest'; name: string; coins: number; diamonds: number; avatar: number | null }
@@ -32,8 +33,12 @@ type OAuthStart = {
 interface AccountStore {
   admin: AdminStore
   accountById(id: string): Account | undefined | Promise<Account | undefined>
+  walletSnapshot(id: string): { account: Account; rewards: WalletRewards } | undefined |
+    Promise<{ account: Account; rewards: WalletRewards } | undefined>
+  applyWalletAction(id: string, requestId: string, action: WalletAction): WalletReceipt | Promise<WalletReceipt>
   fundMatchPot(pot: MatchPot): { id: string; coins: number }[] | Promise<{ id: string; coins: number }[]>
-  settleMatchPot(id: string, winners: string[], expiredBefore?: number): boolean | Promise<boolean>
+  recordMatchPotForfeits(id: string, accountIds: string[]): void | Promise<void>
+  settleMatchPot(id: string, winners: string[], expiredBefore?: number, forfeits?: string[]): boolean | Promise<boolean>
   renewMatchPots(ids: string[], expiresAt: number): void | Promise<void>
   expiredMatchPots(now: number): Pick<MatchPot, 'id' | 'accounts'>[] | Promise<Pick<MatchPot, 'id' | 'accounts'>[]>
   createAccount(input: AccountRecord): Account | Promise<Account>
@@ -57,8 +62,8 @@ export class InsufficientMatchCoins extends Error {
   constructor(readonly accountId: string) { super('A player does not have enough online coins.') }
 }
 
-function potCredits(pot: Pick<MatchPot, 'accounts' | 'entry'>, winners: string[]) {
-  if (!winners.length) return pot.accounts.map(id => ({ id, amount: pot.entry }))
+function potCredits(pot: Pick<MatchPot, 'accounts' | 'entry'>, winners: string[], forfeits: string[]) {
+  if (!winners.length) return pot.accounts.filter(id => !forfeits.includes(id)).map(id => ({ id, amount: pot.entry }))
   const recipients = [...new Set(winners)]
   if (recipients.some(id => !pot.accounts.includes(id))) throw Error('Winner was not in the match pot')
   const total = pot.entry * pot.accounts.length
@@ -69,6 +74,16 @@ function potCredits(pot: Pick<MatchPot, 'accounts' | 'entry'>, winners: string[]
 
 function walletEvent(matchId: string, accountId: string, kind: string, coins: number): Activity {
   return { id: matchId + ':' + kind + ':' + accountId, at: Date.now(), accountId, matchId, kind, coins }
+}
+
+function walletActionEvent(id: string, requestId: string, action: WalletAction, receipt: WalletReceipt): Activity {
+  return { id: id + ':wallet:' + requestId, accountId: id, at: Date.now(), kind: 'wallet.' + action.kind,
+    coins: receipt.coinChange, diamonds: receipt.diamondChange }
+}
+
+function replayWalletAction(saved: { action: string; receipt: WalletReceipt }, action: string) {
+  if (saved.action !== action) throw new WalletRuleError('This wallet request was already used.')
+  return saved.receipt
 }
 
 function sqliteStore(file: string): AccountStore {
@@ -100,6 +115,22 @@ function sqliteStore(file: string): AccountStore {
         expires_at INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS match_pots_expiry ON match_pots(expires_at);
+      CREATE TABLE IF NOT EXISTS match_pot_forfeits (
+        pot_id TEXT NOT NULL REFERENCES match_pots(id) ON DELETE CASCADE,
+        account_id TEXT NOT NULL,
+        PRIMARY KEY (pot_id, account_id)
+      );
+      CREATE TABLE IF NOT EXISTS wallet_rewards (
+        account_id TEXT PRIMARY KEY REFERENCES accounts(id),
+        rewards TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS wallet_actions (
+        account_id TEXT NOT NULL REFERENCES accounts(id),
+        request_id TEXT NOT NULL,
+        action TEXT NOT NULL,
+        receipt TEXT NOT NULL,
+        PRIMARY KEY (account_id, request_id)
+      );
       CREATE TABLE IF NOT EXISTS oauth (
         state TEXT PRIMARY KEY,
         request_hash TEXT UNIQUE NOT NULL,
@@ -126,6 +157,10 @@ function sqliteStore(file: string): AccountStore {
   }
   const fields = 'id, provider, name, coins, diamonds, avatar'
   const getAccount = (id: string) => db.prepare('SELECT ' + fields + ' FROM accounts WHERE id = ?').get(id) as Account | undefined
+  const walletRewards = (id: string) => {
+    const row = db.prepare('SELECT rewards FROM wallet_rewards WHERE account_id = ?').get(id)
+    return row ? JSON.parse(String(row.rewards)) as WalletRewards : emptyWalletRewards()
+  }
   const admin = sqliteAdmin(db)
   function transaction<T>(operation: () => T): T {
     db.exec('BEGIN IMMEDIATE')
@@ -141,6 +176,33 @@ function sqliteStore(file: string): AccountStore {
   return {
     admin,
     accountById: getAccount,
+    walletSnapshot(id) {
+      const row = db.prepare(`SELECT accounts.*, wallet_rewards.rewards FROM accounts
+        LEFT JOIN wallet_rewards ON accounts.id = wallet_rewards.account_id WHERE accounts.id = ?`).get(id)
+      if (!row) return
+      const { id: accountId, provider, name, coins, diamonds, avatar, rewards } = row
+      return {
+        account: { id: accountId, provider, name, coins, diamonds, avatar } as Account,
+        rewards: rewards ? JSON.parse(String(rewards)) as WalletRewards : emptyWalletRewards(),
+      }
+    },
+    applyWalletAction(id, requestId, action) {
+      return transaction(() => {
+        const key = JSON.stringify(action)
+        const saved = db.prepare('SELECT action, receipt FROM wallet_actions WHERE account_id = ? AND request_id = ?').get(id, requestId)
+        if (saved) return replayWalletAction({ action: String(saved.action), receipt: JSON.parse(String(saved.receipt)) }, key)
+        const account = getAccount(id)
+        if (!account) throw new WalletRuleError('Wallet account is unavailable.')
+        const { coins, diamonds } = account
+        const receipt = resolveWalletAction(action, { coins, diamonds, rewards: walletRewards(id) }, Date.now())
+        db.prepare('UPDATE accounts SET coins = ?, diamonds = ? WHERE id = ?').run(receipt.coins, receipt.diamonds, id)
+        db.prepare('INSERT INTO wallet_rewards VALUES (?, ?) ON CONFLICT(account_id) DO UPDATE SET rewards = excluded.rewards')
+          .run(id, JSON.stringify(receipt.rewards))
+        db.prepare('INSERT INTO wallet_actions VALUES (?, ?, ?, ?)').run(id, requestId, key, JSON.stringify(receipt))
+        admin.saveActivity([walletActionEvent(id, requestId, action, receipt)])
+        return receipt
+      })
+    },
     fundMatchPot(pot) {
       return transaction(() => {
         db.prepare('INSERT INTO match_pots VALUES (?, ?, ?, ?)').run(pot.id, pot.entry, JSON.stringify(pot.accounts), pot.expiresAt)
@@ -154,13 +216,24 @@ function sqliteStore(file: string): AccountStore {
         return balances
       })
     },
-    settleMatchPot(id, winners, expiredBefore) {
+    recordMatchPotForfeits(id, accountIds) {
+      transaction(() => {
+        const row = db.prepare('SELECT accounts FROM match_pots WHERE id = ?').get(id)
+        if (!row) return
+        const accounts = JSON.parse(String(row.accounts)) as string[]
+        const record = db.prepare('INSERT OR IGNORE INTO match_pot_forfeits VALUES (?, ?)')
+        for (const account of accountIds) if (accounts.includes(account)) record.run(id, account)
+      })
+    },
+    settleMatchPot(id, winners, expiredBefore, forfeits = []) {
       return transaction(() => {
         const row = db.prepare('SELECT entry, accounts, expires_at FROM match_pots WHERE id = ?').get(id) as
           { entry: number; accounts: string; expires_at: number } | undefined
         if (!row || (expiredBefore !== undefined && row.expires_at > expiredBefore)) return false
         const credit = db.prepare('UPDATE accounts SET coins = coins + ? WHERE id = ?')
-        const credits = potCredits({ entry: row.entry, accounts: JSON.parse(row.accounts) as string[] }, winners)
+        const stored = db.prepare('SELECT account_id FROM match_pot_forfeits WHERE pot_id = ?').all(id)
+        const credits = potCredits({ entry: row.entry, accounts: JSON.parse(row.accounts) as string[] }, winners,
+          [...forfeits, ...stored.map(row => String(row.account_id))])
         for (const { id, amount } of credits) {
           if (credit.run(amount, id).changes !== 1) throw Error('Could not credit match coins')
         }
@@ -276,7 +349,7 @@ function sqliteStore(file: string): AccountStore {
   }
 }
 
-type MongoAccount = Omit<AccountRecord, 'id'> & { _id: string }
+type MongoAccount = Omit<AccountRecord, 'id'> & { _id: string; walletRewards?: WalletRewards }
 type MongoSession = { _id: string; accountId: string; expires: Date }
 type MongoFriend = { accountId: string; friendId: string; source: FriendSource; addedAt: number }
 type MongoAttempt = Omit<OAuthStart, 'expires' | 'state'> & {
@@ -304,7 +377,8 @@ async function mongoStore(uri: string): Promise<AccountStore> {
   const sessions = database.collection<MongoSession>('sessions')
   const friends = database.collection<MongoFriend>('friends')
   const oauth = database.collection<MongoAttempt>('oauth')
-  const pots = database.collection<Omit<MatchPot, 'id'> & { _id: string }>('match_pots')
+  const pots = database.collection<Omit<MatchPot, 'id'> & { _id: string; forfeits?: string[] }>('match_pots')
+  const walletActions = database.collection<{ _id: string; accountId: string; action: string; receipt: WalletReceipt }>('wallet_actions')
   let admin: AdminStore
   try {
     await client.connect()
@@ -313,6 +387,7 @@ async function mongoStore(uri: string): Promise<AccountStore> {
       sessions.createIndex({ expires: 1 }, { expireAfterSeconds: 0 }),
       friends.createIndex({ accountId: 1, friendId: 1 }, { unique: true }),
       pots.createIndex({ expiresAt: 1 }),
+      walletActions.createIndex({ accountId: 1 }),
       oauth.createIndexes([
         { key: { requestHash: 1 }, unique: true },
         { key: { expires: 1 }, expireAfterSeconds: 0 },
@@ -331,6 +406,36 @@ async function mongoStore(uri: string): Promise<AccountStore> {
   return {
     admin,
     accountById: getAccount,
+    async walletSnapshot(id) {
+      const row = await accounts.findOne({ _id: id })
+      if (row) return { account: publicAccount(row), rewards: row.walletRewards ?? emptyWalletRewards() }
+    },
+    async applyWalletAction(id, requestId, action) {
+      const actionId = id + ':' + requestId
+      const key = JSON.stringify(action)
+      try {
+        return await client.withSession(session => session.withTransaction(async () => {
+          const saved = await walletActions.findOne({ _id: actionId }, { session })
+          if (saved) return replayWalletAction(saved, key)
+          const account = await accounts.findOne({ _id: id }, { session })
+          if (!account) throw new WalletRuleError('Wallet account is unavailable.')
+          const progress = account.walletRewards ?? emptyWalletRewards()
+          const { coins, diamonds } = account
+          const receipt = resolveWalletAction(action, { coins, diamonds, rewards: progress }, Date.now())
+          await accounts.updateOne({ _id: id }, {
+            $set: { coins: receipt.coins, diamonds: receipt.diamonds, walletRewards: receipt.rewards },
+          }, { session })
+          await walletActions.insertOne({ _id: actionId, accountId: id, action: key, receipt }, { session })
+          await admin.saveActivity([walletActionEvent(id, requestId, action, receipt)], session)
+          return receipt
+        }))
+      } catch (error) {
+        if (!(error instanceof MongoServerError) || error.code !== 11000) throw error
+        const saved = await walletActions.findOne({ _id: actionId })
+        if (!saved) throw error
+        return replayWalletAction(saved, key)
+      }
+    },
     async fundMatchPot({ id, ...pot }) {
       return client.withSession(session => session.withTransaction(async () => {
         await pots.insertOne({ _id: id, ...pot }, { session })
@@ -345,13 +450,20 @@ async function mongoStore(uri: string): Promise<AccountStore> {
         return balances
       }))
     },
-    settleMatchPot(id, winners, expiredBefore) {
+    async recordMatchPotForfeits(id, accountIds) {
+      if (!accountIds.length) return
+      const pot = await pots.findOne({ _id: id }, { projection: { accounts: 1 } })
+      if (!pot) return
+      const forfeits = accountIds.filter(account => pot.accounts.includes(account))
+      if (forfeits.length) await pots.updateOne({ _id: id }, { $addToSet: { forfeits: { $each: forfeits } } })
+    },
+    settleMatchPot(id, winners, expiredBefore, forfeits = []) {
       return client.withSession(session => session.withTransaction(async () => {
         const pot = await pots.findOneAndDelete({ _id: id,
           ...(expiredBefore === undefined ? {} : { expiresAt: { $lte: expiredBefore } }),
         }, { session })
         if (!pot) return false
-        const credits = potCredits(pot, winners)
+        const credits = potCredits(pot, winners, [...forfeits, ...(pot.forfeits ?? [])])
         for (const { id: accountId, amount } of credits) {
           const credit = await accounts.updateOne({ _id: accountId }, { $inc: { coins: amount } }, { session })
           if (!credit.matchedCount) throw Error('Could not credit match coins')

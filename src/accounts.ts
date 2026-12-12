@@ -4,6 +4,7 @@ import { accountStore, AccountStorageUnavailable, type Account, type Provider } 
 import { trackActivity } from './adminTracking.js'
 import { readLocalMatchReport } from './localMatchReport.js'
 import { activeRoomFor, allRooms } from './room.js'
+import { readWalletAction, WalletRuleError } from './wallet.js'
 
 const WELCOME_COINS = 1000
 const WELCOME_DIAMONDS = 10
@@ -190,7 +191,7 @@ async function finishOAuth(res: ServerResponse, provider: Provider, params: URLS
   }
 }
 
-export async function serveAccounts(req: IncomingMessage, res: ServerResponse) {
+export async function serveAccounts(req: IncomingMessage, res: ServerResponse, walletChanged?: (ids: string[]) => void) {
   res.setHeader('Access-Control-Allow-Origin', '*')
   res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type')
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS')
@@ -251,11 +252,28 @@ export async function serveAccounts(req: IncomingMessage, res: ServerResponse) {
       if (!account) throw new HttpError(410, 'Sign-in ended. Please try again.')
       return json(res, 200, await sessionFor(account, requestKey))
     }
-    if (pathname === '/auth/me' || pathname === '/auth/avatar' || pathname === '/auth/local-match' || pathname === '/auth/active-room'
+    if (pathname === '/auth/me' || pathname === '/auth/avatar' || pathname === '/auth/local-match' || pathname === '/auth/active-room' || pathname === '/auth/wallet'
         || pathname === '/auth/friends' || pathname === '/auth/friends/search') {
       const account = await authenticatedAccount(req.headers.authorization?.match(/^Bearer (.+)$/i)?.[1])
       if (!account) throw new HttpError(401, 'Your session expired. Please sign in again.')
       if (req.method === 'GET' && pathname === '/auth/me') return json(res, 200, account)
+      if (req.method === 'GET' && pathname === '/auth/wallet') {
+        const store = await accountStore()
+        const wallet = await store.walletSnapshot(account.id)
+        if (!wallet) throw new HttpError(404, 'Wallet account is unavailable.')
+        return json(res, 200, wallet)
+      }
+      if (req.method === 'POST' && pathname === '/auth/wallet') {
+        const input = await body(req)
+        const action = readWalletAction(input)
+        if (!action || typeof input.requestId !== 'string' || !/^[a-f\d]{32}$/.test(input.requestId)) {
+          throw new HttpError(400, 'Invalid wallet action.')
+        }
+        const store = await accountStore()
+        const receipt = await store.applyWalletAction(account.id, input.requestId, action)
+        walletChanged?.([account.id])
+        return json(res, 200, receipt)
+      }
       if (req.method === 'GET' && pathname === '/auth/active-room') {
         return json(res, 200, { code: activeRoomFor(account.id)?.code ?? null })
       }
@@ -319,6 +337,7 @@ export async function serveAccounts(req: IncomingMessage, res: ServerResponse) {
     }
     return json(res, 404, { error: 'Not found' })
   } catch (error) {
+    if (error instanceof WalletRuleError) return json(res, 409, { error: error.message })
     if (error instanceof HttpError) return json(res, error.status, { error: error.message })
     if (error instanceof AccountStorageUnavailable) return json(res, 503, { error: error.message })
     console.error('[auth] Account request failed', error instanceof Error ? error.name : 'Unknown error')

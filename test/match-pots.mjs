@@ -40,4 +40,19 @@ test('coin pots debit atomically, settle once, split team prizes and refund expi
   assert.deepEqual(await store.expiredMatchPots(500), [{ id: 'abandoned', accounts: ['b', 'd'] }])
   assert.equal(await store.settleMatchPot('abandoned', [], 500), true)
   assert.deepEqual(await balances(), [1800, 200, 1500, 500])
+
+  await fund('bot-win', 100, ['a', 'b'])
+  await store.recordMatchPotForfeits('bot-win', ['a', 'a'])
+  assert.equal(await store.settleMatchPot('bot-win', []), true)
+  assert.equal(await store.settleMatchPot('bot-win', []), false)
+  assert.deepEqual(await balances(), [1700, 200, 1500, 500])
+
+  await fund('exit-and-settle', 100, ['c', 'd'])
+  assert.equal(await store.settleMatchPot('exit-and-settle', [], undefined, ['d']), true)
+  assert.deepEqual(await balances(), [1700, 200, 1500, 400])
+
+  await fund('expired-with-forfeit', 100, ['c'])
+  await store.recordMatchPotForfeits('expired-with-forfeit', ['c'])
+  assert.equal(await store.settleMatchPot('expired-with-forfeit', [], 200), true)
+  assert.deepEqual(await balances(), [1700, 200, 1400, 400])
 })

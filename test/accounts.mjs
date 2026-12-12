@@ -53,6 +53,53 @@ test('guest retries share one account and starter balance and restore the avatar
   assert.deepEqual((await call('guest', { method: 'POST', data })).result, { token, account: { ...account, avatar: 2 } })
 })
 
+test('wallet rewards, stakes and retries use the same guest account balance', async t => {
+  let time = Date.now()
+  t.mock.method(Date, 'now', () => time)
+  const data = { key: randomBytes(32).toString('hex') }
+  const { result: { token } } = await call('guest', { method: 'POST', data })
+  const action = (kind, fields = {}, requestId = randomBytes(16).toString('hex')) =>
+    call('wallet', { method: 'POST', token, data: { kind, requestId, ...fields } })
+
+  assert.equal((await call('wallet')).status, 401)
+  const chestId = randomBytes(16).toString('hex')
+  const [chest, retry] = await Promise.all([action('chest', {}, chestId), action('chest', {}, chestId)])
+  assert.equal(chest.status, 200)
+  assert.deepEqual(chest, retry)
+  assert.ok(chest.result.coinChange >= 250 && chest.result.coinChange <= 999)
+  assert.equal((await action('chest')).status, 409)
+  assert.equal((await action('spin', {}, chestId)).status, 409)
+  assert.equal((await action('milestone', { goal: 3 })).status, 409)
+
+  let expected = 1000 + chest.result.coinChange
+  const concurrentSpins = await Promise.all([action('spin'), action('spin')])
+  const spin = concurrentSpins.find(reply => reply.status === 200)
+  assert.equal(concurrentSpins.filter(reply => reply.status === 409).length, 1)
+  expected += spin.result.coinChange
+  for (let i = 0; i < 2; i++) {
+    time += 24 * 60 * 60_000
+    const next = await action('spin')
+    assert.equal(next.status, 200)
+    expected += next.result.coinChange
+  }
+  assert.equal((await action('milestone', { goal: 3 })).result.diamondChange, 10)
+  assert.equal((await action('milestone', { goal: 3 })).status, 409)
+  assert.equal((await action('coin-flip', { pick: 'heads', stake: 1 })).status, 400)
+  const flipId = randomBytes(16).toString('hex')
+  const flip = await action('coin-flip', { pick: 'heads', stake: 100 }, flipId)
+  assert.equal(flip.status, 200)
+  assert.equal(flip.result.coinChange, flip.result.result === 'heads' ? 100 : -100)
+  assert.deepEqual(await action('coin-flip', { pick: 'heads', stake: 100 }, flipId), flip)
+  assert.equal((await action('coin-flip', { pick: 'heads', stake: 100 })).status, 409)
+  expected += flip.result.coinChange
+
+  const wallet = await call('wallet', { token })
+  assert.equal(wallet.result.account.coins, expected)
+  assert.equal(wallet.result.account.diamonds, 20)
+  assert.deepEqual(wallet.result.rewards.claimedMilestones, [3])
+  assert.equal((await call('me', { token })).result.coins, expected)
+})
+
 test('social sign-in requires both the device key and the provider callback receipt', async (t) => {
   let googleSubject = 'google-person'
   let googleName
@@ -112,6 +159,15 @@ test('social sign-in requires both the device key and the provider callback rece
   assert.equal(returned.account.id, preview.account.id)
   assert.equal(returned.account.name, 'Asha Verma')
   assert.equal((await authorize('facebook')).account.name, initialAccounts.get('facebook').name)
+  assert.notEqual(returned.token, preview.token)
+  const spin = await call('wallet', {
+    method: 'POST', token: preview.token, data: { kind: 'spin', requestId: randomBytes(16).toString('hex') },
+  })
+  assert.equal(spin.status, 200)
+  const walletOnSecondDevice = await call('wallet', { token: returned.token })
+  assert.equal(walletOnSecondDevice.result.account.coins, 1000 + spin.result.coinChange)
+  assert.equal(walletOnSecondDevice.result.rewards.lastSpinPrize, spin.result.coinChange)
+  assert.equal((await authorize('facebook')).account.coins, 1000)
 
   googleSubject = 'new-google-person'
   googleName = 'Ananya Venkataraman'

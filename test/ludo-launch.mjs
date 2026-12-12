@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { io } from 'socket.io-client'
 
 const base = process.env.URL ?? 'http://127.0.0.1:8297'
+const paidEntry = process.env.CGP_TEST_PAID_MATCHES === '1' ? 100 : 0
 const proxy = createServer((req, res) => {
   const upstream = request(new URL(req.url, base), { method: req.method, headers: req.headers }, response => {
     setTimeout(() => {
@@ -40,15 +41,31 @@ function data(socket, event) {
 
 async function playMatch({ label, seats, classic, publicTable, voice, reconnect, pollingUrl }) {
   const clients = new Set()
-  async function connect(url, channel = '/', playerId = randomUUID(), name = 'Tester') {
+  async function balance(player) {
+    const response = await fetch(base + '/auth/me', { headers: { Authorization: 'Bearer ' + player.token } })
+    assert.equal(response.status, 200)
+    return (await response.json()).coins
+  }
+  async function connect(url, channel = '/', playerId = randomUUID(), name = 'Tester', token) {
+    if (paidEntry && channel === '/' && !token) {
+      const response = await fetch(base + '/auth/guest', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: randomUUID().replaceAll('-', '') + randomUUID().replaceAll('-', '') }),
+      })
+      assert.equal(response.status, 200)
+      const session = await response.json()
+      playerId = session.account.id
+      token = session.token
+    }
     const socket = io(url + channel, { forceNew: true, reconnection: false, transports: url === base ? ['websocket'] : ['polling'] })
     clients.add(socket)
-    const player = { socket, url, playerId, name, state: null, rolls: [], moves: [] }
+    const player = { socket, url, playerId, name, token, state: null, rolls: [], moves: [], walletEvents: 0 }
     socket.on('room:state', state => { player.state = state })
     socket.on('match:rolled', roll => player.rolls.push(roll))
     socket.on('match:moved', move => player.moves.push(move))
+    socket.on('wallet:changed', () => { player.walletEvents++ })
     await data(socket, 'connect')
-    if (channel === '/') await accepted(socket, 'identify', { playerId, name })
+    if (channel === '/') await accepted(socket, 'identify', { playerId, name, token })
     return player
   }
 
@@ -56,16 +73,17 @@ async function playMatch({ label, seats, classic, publicTable, voice, reconnect,
     const players = await Promise.all(Array.from({ length: seats }, (_, i) =>
       connect(i === 1 && pollingUrl ? pollingUrl : base, '/', randomUUID(), `Tester ${i + 1}`)))
     const host = players[0]
+    const startingBalances = paidEntry ? await Promise.all(players.map(balance)) : []
     const started = data(host.socket, 'match:started')
     let code
     if (publicTable) {
       for (const player of players) {
-        const joined = await accepted(player.socket, 'room:quick', { game: 'ludo', table: 'duel', entry: 0 })
+        const joined = await accepted(player.socket, 'room:quick', { game: 'ludo', table: 'duel', entry: paidEntry })
         code ??= joined.snapshot.code
         assert.equal(joined.snapshot.code, code)
       }
     } else {
-      code = (await accepted(host.socket, 'room:create', { game: 'ludo', entry: 0 })).snapshot.code
+      code = (await accepted(host.socket, 'room:create', { game: 'ludo', entry: paidEntry })).snapshot.code
       if (!classic) await accepted(host.socket, 'room:variant', { variant: 'quick' })
       for (const player of players.slice(1)) await accepted(player.socket, 'room:join', { code })
       for (const player of players.slice(1)) player.socket.emit('room:ready', { ready: true })
@@ -76,6 +94,7 @@ async function playMatch({ label, seats, classic, publicTable, voice, reconnect,
     assert.equal(members.length, seats)
     assert.equal(host.state?.variant ?? (classic ? 'classic' : 'quick'), classic ? 'classic' : 'quick')
     for (const player of players) player.seat = members.find(member => member.playerId === player.playerId).seat
+    if (paidEntry) assert.deepEqual(await Promise.all(players.map(balance)), startingBalances.map(value => value - paidEntry))
     await waitFor(() => players.every(p => p.state?.match?.opensAt === opening.opensAt), 'shared start')
     const stats = { rolls: 0, moves: 0, passedRolls: 0, rejoined: false }
 
@@ -129,7 +148,7 @@ async function playMatch({ label, seats, classic, publicTable, voice, reconnect,
           player.socket.disconnect()
           await waitFor(() => host.state?.members.find(member => member.playerId === player.playerId)?.connected === false,
             'peer shown offline before rejoining')
-          const restored = await connect(player.url, '/', player.playerId, player.name)
+          const restored = await connect(player.url, '/', player.playerId, player.name, player.token)
           const comeback = (await accepted(restored.socket, 'room:join', { code })).snapshot
           assert.deepEqual(comeback.match.lastRoll, { seat: event.seat, die: event.die, startsAt: event.startsAt })
           assert.equal(comeback.match.current, host.state.match.current)
@@ -139,6 +158,7 @@ async function playMatch({ label, seats, classic, publicTable, voice, reconnect,
           // Align event history so all subsequent events can be compared at the same index.
           restored.rolls.unshift(...player.rolls)
           restored.moves.unshift(...player.moves)
+          restored.walletEvents += player.walletEvents
           players[1] = restored
           if (voice) await joinVoice(restored)
           stats.rejoined = true
@@ -160,6 +180,14 @@ async function playMatch({ label, seats, classic, publicTable, voice, reconnect,
     for (const player of players) assert.deepEqual(player.state.match, host.state.match)
     assert.ok(stats.passedRolls > 0 && stats.moves > 0)
     assert.equal(stats.rejoined, Boolean(reconnect))
+    if (paidEntry) {
+      const winner = host.state.match.ranking[0]
+      assert.ok(players.some(player => player.seat === winner))
+      await waitFor(() => players.every(player => player.walletEvents >= 2), 'wallet payout notifications')
+      const expected = startingBalances.map((value, index) => value - paidEntry + (players[index].seat === winner ? paidEntry * seats : 0))
+      assert.deepEqual(await Promise.all(players.map(balance)), expected)
+      console.log(`${label}: prize ${paidEntry * seats} credited to seat ${winner}. Final wallets ${expected.join(', ')}.`)
+    }
     console.log(`${label}: completed, ${JSON.stringify(stats)}, final seats ${host.state.match.ranking.join(', ')}`)
   } finally {
     for (const client of clients) client.disconnect()

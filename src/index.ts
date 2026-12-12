@@ -80,7 +80,7 @@ const http = createServer((req, res) => {
       socket.data.accountId ? [String(socket.data.accountId)] : [])))
     return
   }
-  if (path.startsWith('/auth/')) { void serveAccounts(req, res); return }
+  if (path.startsWith('/auth/')) { void serveAccounts(req, res, walletChanged); return }
   if (path.startsWith('/avatars/metaperson/')) { void serveMetaPerson(req,res); return }
   if (path === '/avatars/fit') { void fitPortrait(req, res); return }
   if (serveQualityConfig(path, req, res)) return
@@ -126,11 +126,19 @@ const POT_LEASE_MS = 5 * 60_000
 const startingRooms = new WeakSet<Room>()
 /** How long a match of bots keeps going after its last player drops off. */
 const ABANDONED_MS = 45_000
-type FundedRoom = { pot: MatchPot; seats: Map<Seat, string>; winners?: string[]; settling?: boolean }
+type FundedRoom = { pot: MatchPot; seats: Map<Seat, string>; forfeits: Set<string>; pendingForfeits: Set<string>; winners?: string[]; settling?: boolean }
 const fundedRooms = new Map<Room, FundedRoom>()
 
 function walletChanged(players: string[]) {
   for (const id of players) io.to(`wallet:${id}`).emit('wallet:changed')
+}
+
+async function persistForfeits(funded: FundedRoom) {
+  const pending = [...funded.pendingForfeits]
+  if (!pending.length) return
+  const store = await accountStore()
+  await store.recordMatchPotForfeits(funded.pot.id, pending)
+  for (const account of pending) funded.pendingForfeits.delete(account)
 }
 
 async function settlePot(room: Room, winners: string[]) {
@@ -140,7 +148,7 @@ async function settlePot(room: Room, winners: string[]) {
   funded.settling = true
   try {
     const store = await accountStore()
-    await store.settleMatchPot(funded.pot.id, recipients)
+    await store.settleMatchPot(funded.pot.id, recipients, undefined, [...funded.forfeits])
     fundedRooms.delete(room)
     walletChanged(funded.pot.accounts)
   } catch (error) {
@@ -345,7 +353,7 @@ async function launchMatch(room: Room, byPlayerId: string | null): Promise<strin
       try {
         const store = await accountStore()
         const balances = await store.fundMatchPot(pot)
-        fundedRooms.set(room, { pot, seats })
+        fundedRooms.set(room, { pot, seats, forfeits: new Set(), pendingForfeits: new Set() })
         const paying = room.members.filter(member => member.seat !== null && !member.bot)
         const sameSeats = paying.every(member => seats.get(member.seat!) === member.playerId) && paying.length === seats.size
         if (!sameSeats || (byPlayerId !== null && room.hostId !== byPlayerId) || canStart(room)) {
@@ -556,7 +564,17 @@ io.on('connection', (socket) => {
       const member = room.members.find(item => item.playerId === me.playerId)
       if (member) member.forfeited = true
       markDisconnected(socket.id)
-      if (seat !== null && eliminateSeat(room, seat)) settleResults(room)
+      if (seat !== null && eliminateSeat(room, seat)) {
+        const funded = fundedRooms.get(room)
+        if (funded?.seats.has(seat)) {
+          funded.forfeits.add(me.playerId)
+          funded.pendingForfeits.add(me.playerId)
+          void persistForfeits(funded).catch(error => {
+            console.warn('[match pot] Forfeit write will retry:', error instanceof Error ? error.name : 'Unknown error')
+          })
+        }
+        settleResults(room)
+      }
       publish(room)
       return
     }
@@ -718,7 +736,10 @@ setInterval(async () => {
     const store = await accountStore()
     const now = Date.now()
     await store.renewMatchPots([...fundedRooms.values()].map(({ pot }) => pot.id), now + POT_LEASE_MS)
-    for (const [room, funded] of fundedRooms) if (funded.winners) await settlePot(room, funded.winners)
+    for (const [room, funded] of fundedRooms) {
+      if (funded.winners) await settlePot(room, funded.winners)
+      else await persistForfeits(funded)
+    }
     for (const pot of await store.expiredMatchPots(now)) {
       if (await store.settleMatchPot(pot.id, [], now)) walletChanged(pot.accounts)
     }
