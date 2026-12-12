@@ -1,6 +1,7 @@
 import { io } from 'socket.io-client'
 import assert from 'node:assert/strict'
 import { TURN_MS } from '../dist/room.js'
+import { COMPUTER_PROFILES } from '../dist/ludoComputer.js'
 
 const URL = process.env.URL ?? 'http://localhost:8080'
 const log = (...a) => console.log(...a)
@@ -69,7 +70,10 @@ try {
     solo.on('match:started', snapshot => { clearTimeout(timeout); resolve(snapshot) })
   })
   assert.equal(filled.members.length, 4)
-  assert.equal(filled.members.filter((m) => m.bot).length, 3)
+  const bots = filled.members.filter((m) => m.bot)
+  assert.equal(bots.length, 3)
+  assert.equal(new Set(filled.members.map(member => member.name)).size, 4)
+  assert.ok(bots.every(bot => COMPUTER_PROFILES.some(profile => profile.name === bot.name)))
   log('bots filled the empty seats and the match began')
 } finally {
   quick.close()

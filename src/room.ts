@@ -2,7 +2,8 @@ import type { MatchEntry } from './matchEntry.js'
 import { rulesFor, SNAKES_VICTORY_MS, walkMs, type AnyMove, type GameId } from './games.js'
 import type { Ride } from './snakes.js'
 import { DEFAULT_WEAPON, isRanged, readWeapon, type Weapon } from './weapons.js'
-import { chooseComputerMove, COMPUTER_PROFILES, computerProfile } from './ludoComputer.js'
+import { chooseComputerMove, computerProfile } from './ludoComputer.js'
+import { publicOpponentName } from './onlineBot.js'
 import {
   applyMove,
   createTokens,
@@ -277,12 +278,10 @@ export function humansOf(room: Room): Member[] {
 export function fillWithBots(room: Room) {
   const taken = new Set(room.members.map(member => member.seat))
   const used = new Set(room.members.map(member => member.name.toLowerCase()))
-  const indianNames = room.publicTable && room.game === 'ludo'
-  const offset = Number(room.code) % COMPUTER_PROFILES.length
-  const names = indianNames ? [...COMPUTER_PROFILES.slice(offset), ...COMPUTER_PROFILES.slice(0, offset)].map(profile => profile.name) : BOT_NAMES
   for (const seat of seatOrderFor(room)) {
     if (room.members.length >= room.size || taken.has(seat)) continue
-    const name = names.find(candidate => !used.has(candidate.toLowerCase())) ?? 'Bot ' + (seat + 1)
+    const name = room.publicTable ? publicOpponentName(used, Number(room.code))
+      : BOT_NAMES.find(candidate => !used.has(candidate.toLowerCase())) ?? 'Bot ' + (seat + 1)
     used.add(name.toLowerCase())
     taken.add(seat)
     room.members.push({
