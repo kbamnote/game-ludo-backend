@@ -323,13 +323,14 @@ export async function serveAccounts(req: IncomingMessage, res: ServerResponse, w
         return json(res, 200, { ok: true })
       }
       if (req.method === 'PUT' && pathname === '/auth/avatar') {
-        const { avatar } = await body(req)
-        if (typeof avatar !== 'number' || !Number.isInteger(avatar) || avatar < 0 || avatar > 4) {
+        const { avatar, avatarId } = await body(req)
+        if (typeof avatar !== 'number' || !Number.isInteger(avatar) || avatar < 0 || avatar > 4 ||
+          (avatarId !== undefined && (avatar !== 4 || typeof avatarId !== 'string' || !/^[a-f0-9]{64}$/.test(avatarId)))) {
           throw new HttpError(400, 'Choose one of the available avatars')
         }
         const store = await accountStore()
-        const updated = await store.saveAvatar(account.id, avatar)
-        if (updated && account.avatar !== avatar) trackActivity({
+        const updated = await store.saveAvatar(account.id, avatar, avatarId as string | undefined)
+        if (updated && (account.avatar !== avatar || account.avatarId !== avatarId)) trackActivity({
           kind: 'account.avatar', accountId: account.id, name: account.name, detail: 'Avatar ' + avatar,
         })
         return json(res, 200, updated)

@@ -6,7 +6,7 @@ import { mongoAdmin, sqliteAdmin, type Activity, type AdminStore } from './admin
 import { emptyWalletRewards, resolveWalletAction, WalletRuleError, type WalletAction, type WalletReceipt, type WalletRewards } from './wallet.js'
 
 export type Provider = 'google' | 'facebook'
-export type Account = { id: string; provider: Provider | 'guest'; name: string; coins: number; diamonds: number; avatar: number | null }
+export type Account = { id: string; provider: Provider | 'guest'; name: string; coins: number; diamonds: number; avatar: number | null; avatarId?: string }
 export type FriendSource = 'game' | 'facebook'
 export type FriendSummary = {
   id: string
@@ -43,7 +43,7 @@ interface AccountStore {
   expiredMatchPots(now: number): Pick<MatchPot, 'id' | 'accounts'>[] | Promise<Pick<MatchPot, 'id' | 'accounts'>[]>
   createAccount(input: AccountRecord): Account | Promise<Account>
   replaceAccountName(id: string, previous: string, name: string): Account | undefined | Promise<Account | undefined>
-  saveAvatar(id: string, avatar: number): Account | undefined | Promise<Account | undefined>
+  saveAvatar(id: string, avatar: number, avatarId?: string): Account | undefined | Promise<Account | undefined>
   saveSession(hash: string, accountId: string, expires: number): void | Promise<void>
   sessionAccount(hash: string): Account | undefined | Promise<Account | undefined>
   startOAuth(attempt: OAuthStart): void | Promise<void>
@@ -86,6 +86,11 @@ function replayWalletAction(saved: { action: string; receipt: WalletReceipt }, a
   return saved.receipt
 }
 
+function sqliteAccount(row: Record<string, unknown>): Account {
+  const { id, provider, name, coins, diamonds, avatar, avatar_id } = row
+  return { id, provider, name, coins, diamonds, avatar, ...(typeof avatar_id === 'string' && { avatarId: avatar_id }) } as Account
+}
+
 function sqliteStore(file: string): AccountStore {
   const db = new DatabaseSync(file)
   try {
@@ -101,6 +106,7 @@ function sqliteStore(file: string): AccountStore {
         coins INTEGER NOT NULL,
         diamonds INTEGER NOT NULL,
         avatar INTEGER CHECK (avatar BETWEEN 0 AND 4),
+        avatar_id TEXT,
         UNIQUE (provider, subject)
       );
       CREATE TABLE IF NOT EXISTS sessions (
@@ -151,12 +157,20 @@ function sqliteStore(file: string): AccountStore {
       );
       CREATE INDEX IF NOT EXISTS friends_account ON friends(account_id, added_at DESC);
     `)
+    transaction(() => {
+      if (!db.prepare('PRAGMA table_info(accounts)').all().some(column => column.name === 'avatar_id')) {
+        db.exec('ALTER TABLE accounts ADD COLUMN avatar_id TEXT')
+      }
+    })
   } catch (error) {
     db.close()
     throw error
   }
-  const fields = 'id, provider, name, coins, diamonds, avatar'
-  const getAccount = (id: string) => db.prepare('SELECT ' + fields + ' FROM accounts WHERE id = ?').get(id) as Account | undefined
+  const fields = 'id, provider, name, coins, diamonds, avatar, avatar_id'
+  const getAccount = (id: string) => {
+    const row = db.prepare('SELECT ' + fields + ' FROM accounts WHERE id = ?').get(id)
+    return row && sqliteAccount(row)
+  }
   const walletRewards = (id: string) => {
     const row = db.prepare('SELECT rewards FROM wallet_rewards WHERE account_id = ?').get(id)
     return row ? JSON.parse(String(row.rewards)) as WalletRewards : emptyWalletRewards()
@@ -180,9 +194,9 @@ function sqliteStore(file: string): AccountStore {
       const row = db.prepare(`SELECT accounts.*, wallet_rewards.rewards FROM accounts
         LEFT JOIN wallet_rewards ON accounts.id = wallet_rewards.account_id WHERE accounts.id = ?`).get(id)
       if (!row) return
-      const { id: accountId, provider, name, coins, diamonds, avatar, rewards } = row
+      const { rewards } = row
       return {
-        account: { id: accountId, provider, name, coins, diamonds, avatar } as Account,
+        account: sqliteAccount(row),
         rewards: rewards ? JSON.parse(String(rewards)) as WalletRewards : emptyWalletRewards(),
       }
     },
@@ -253,14 +267,14 @@ function sqliteStore(file: string): AccountStore {
     createAccount({ id, provider, subject, name, coins, diamonds }) {
       db.prepare(`INSERT INTO accounts (id, provider, subject, name, coins, diamonds)
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(provider, subject) DO NOTHING`).run(id, provider, subject, name, coins, diamonds)
-      return db.prepare('SELECT ' + fields + ' FROM accounts WHERE provider = ? AND subject = ?').get(provider, subject) as Account
+      return sqliteAccount(db.prepare('SELECT ' + fields + ' FROM accounts WHERE provider = ? AND subject = ?').get(provider, subject)!)
     },
     replaceAccountName(id, previous, name) {
       db.prepare('UPDATE accounts SET name = ? WHERE id = ? AND name = ?').run(name, id, previous)
       return getAccount(id)
     },
-    saveAvatar(id, avatar) {
-      db.prepare('UPDATE accounts SET avatar = ? WHERE id = ?').run(avatar, id)
+    saveAvatar(id, avatar, avatarId) {
+      db.prepare('UPDATE accounts SET avatar = ?, avatar_id = ? WHERE id = ?').run(avatar, avatarId ?? null, id)
       return getAccount(id)
     },
     saveSession(hash, accountId, expires) {
@@ -362,7 +376,8 @@ type MongoAttempt = Omit<OAuthStart, 'expires' | 'state'> & {
 }
 
 function publicAccount(row: MongoAccount): Account {
-  return { id: row._id, provider: row.provider, name: row.name, coins: row.coins, diamonds: row.diamonds, avatar: row.avatar }
+  return { id: row._id, provider: row.provider, name: row.name, coins: row.coins, diamonds: row.diamonds, avatar: row.avatar,
+    ...(row.avatarId && { avatarId: row.avatarId }) }
 }
 
 async function mongoStore(uri: string): Promise<AccountStore> {
@@ -497,8 +512,9 @@ async function mongoStore(uri: string): Promise<AccountStore> {
       const row = await accounts.findOneAndUpdate({ _id: id, name: previous }, { $set: { name } }, { returnDocument: 'after' })
       return row ? publicAccount(row) : getAccount(id)
     },
-    async saveAvatar(id, avatar) {
-      const row = await accounts.findOneAndUpdate({ _id: id }, { $set: { avatar } }, { returnDocument: 'after' })
+    async saveAvatar(id, avatar, avatarId) {
+      const update = avatarId ? { $set: { avatar, avatarId } } : { $set: { avatar }, $unset: { avatarId: '' as const } }
+      const row = await accounts.findOneAndUpdate({ _id: id }, update, { returnDocument: 'after' })
       return row ? publicAccount(row) : undefined
     },
     async saveSession(hash, accountId, expires) {

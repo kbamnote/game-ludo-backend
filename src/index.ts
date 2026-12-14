@@ -64,7 +64,7 @@ const quickEmojis = new Set(['😂', '🔥', '👏', '😮', '😭', '😡', '�
 const reactionAvailableAt = new WeakMap<Room, number>()
 const soundAvailableAt = new WeakMap<Room, number>()
 const computerEffects = new WeakMap<Room, { busyUntil: number; nextAt: number; pending: boolean }>()
-const MATCH_SOUND_COUNT = 30
+const MATCH_SOUND_COUNT = 31
 const DANCE_SOUND_IDS = new Set([11, 20, 21, 22])
 const INTERNAL_SOUND_IDS = new Set([19])
 // Let the Friends dice finish rolling before the only legal move is played.

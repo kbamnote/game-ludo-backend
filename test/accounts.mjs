@@ -53,6 +53,23 @@ test('guest retries share one account and starter balance and restore the avatar
   assert.deepEqual((await call('guest', { method: 'POST', data })).result, { token, account: { ...account, avatar: 2 } })
 })
 
+test('onboarding saves and restores a full avatar selection', async () => {
+  const data = { key: randomBytes(32).toString('hex') }
+  const { result: { token } } = await call('guest', { method: 'POST', data })
+  const avatarId = randomBytes(32).toString('hex')
+  assert.equal((await call('avatar', { method: 'PUT', token, data: { avatar: 2, avatarId } })).status, 400)
+  assert.equal((await call('avatar', { method: 'PUT', token, data: { avatar: 4, avatarId: 'bad-id' } })).status, 400)
+  const saved = await call('avatar', { method: 'PUT', token, data: { avatar: 4, avatarId } })
+  assert.equal(saved.status, 200)
+  assert.equal(saved.result.avatarId, avatarId)
+  assert.equal((await call('me', { token })).result.avatarId, avatarId)
+  assert.equal((await call('wallet', { token })).result.account.avatarId, avatarId)
+  assert.equal((await call('guest', { method: 'POST', data })).result.account.avatarId, avatarId)
+  const crew = await call('avatar', { method: 'PUT', token, data: { avatar: 1 } })
+  assert.equal(crew.result.avatar, 1)
+  assert.equal('avatarId' in crew.result, false)
+})
+
 test('wallet rewards, stakes and retries use the same guest account balance', async t => {
   let time = Date.now()
   t.mock.method(Date, 'now', () => time)
