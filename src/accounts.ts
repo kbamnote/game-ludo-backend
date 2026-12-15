@@ -105,13 +105,13 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
 }
 
 function callbackPage(res: ServerResponse, link?: string) {
-  const message = link ? 'Opening Cockroach Game Party…' : 'Sign-in could not be completed. Return to the game and try again.'
+  const message = link ? 'Opening 3D Ludo Kings…' : 'Sign-in could not be completed. Return to the game and try again.'
   const nonce = randomBytes(16).toString('base64')
   res.writeHead(link ? 200 : 400, {
     'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
     'Content-Security-Policy': `default-src 'none'; base-uri 'none'; frame-ancestors 'none'; script-src 'nonce-${nonce}'`,
   })
-  res.end('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>CGP Sign-in</title><h1>' + message + '</h1>'
+  res.end('<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>3D Ludo Kings Sign-in</title><h1>' + message + '</h1>'
     + (link ? '<p>If the game doesn’t open, tap <a id="return-link" href="' + link + '">Return to the game</a>.</p>'
       + '<script nonce="' + nonce + '">location.replace(document.getElementById("return-link").href)</script>' : '') + '</html>')
 }

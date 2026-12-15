@@ -4,8 +4,11 @@
  * Keep this policy aligned with the app's account and gameplay data.
  */
 
-const APP_NAME = 'CGP - Cockroach Game Party'
-const UPDATED = '22 November 2026'
+const APP_NAME = '3D Ludo Kings'
+const PREVIOUS_PLAY_NAME = 'CGP -Cockroach Game Party'
+const DEVELOPER_NAME = 'Mr Print World pvt ltd'
+const ANDROID_PACKAGE = 'com.kbamnote.cgp'
+const UPDATED = '15 December 2026'
 
 /** Overridable with CONTACT_EMAIL in the Railway service variables. */
 const CONTACT = process.env.CONTACT_EMAIL ?? 'kunalbamnote7@gmail.com'
@@ -43,12 +46,6 @@ export function privacyHtml(): string {
   ul { padding-left: 20px; }
   li { margin: 5px 0; }
   code { background: rgba(0,0,0,0.3); padding: 1px 6px; border-radius: 5px; font-size: 14px; }
-  .note {
-    margin-top: 28px; padding: 14px 16px;
-    background: rgba(255, 198, 46, 0.12);
-    border-left: 3px solid #ffc62e;
-    border-radius: 8px; font-size: 14.5px;
-  }
   a { color: #8ec3ff; }
   footer { margin-top: 26px; font-size: 13px; color: #9fb8e4; }
 </style>
@@ -56,18 +53,23 @@ export function privacyHtml(): string {
 <body>
 <main>
   <div class="card">
-    <h1>Privacy Policy</h1>
-    <p class="updated">${APP_NAME} · Last updated ${UPDATED}</p>
+    <h1>${APP_NAME} Privacy Policy</h1>
+    <p class="updated">Last updated ${UPDATED}</p>
 
     <p>
-      This policy explains how ${APP_NAME} handles game data and optional live voice.
+      This privacy policy applies to ${APP_NAME}, also listed on Google Play as
+      ${PREVIOUS_PLAY_NAME} (Android package <code>${ANDROID_PACKAGE}</code>).
+      The Google Play developer and publisher is <strong>${DEVELOPER_NAME}</strong>.
+    </p>
+    <p>
+      This policy explains how the game handles account data, gameplay, and optional live voice.
       You can sign in with Google or Facebook, or use a guest account.
       The game uses a nickname so other players can tell you apart.
     </p>
 
     <h2>What the app collects</h2>
     <ul>
-      <li><strong>Match history and activity.</strong> We keep account, match and wallet events to show game history and operate CGP. Computer, Pass &amp; Play and Tournament results can sync when you reconnect. A local report includes the game mode, time, seats and placements. Other local players are listed by seat.</li>
+      <li><strong>Match history and activity.</strong> We keep account, match and wallet events to show game history and operate ${APP_NAME}. Computer, Pass &amp; Play and Tournament results can sync when you reconnect. A local report includes the game mode, time, seats and placements. Other local players are listed by seat.</li>
       <li>
         <strong>Account information.</strong> We assign a game account ID and store a hashed
         sign-in identifier, the starter balance and your selected starter avatar. For guest
@@ -169,15 +171,10 @@ export function privacyHtml(): string {
     </p>
 
     <h2>Contact</h2>
-    <p>Questions about this policy: <a href="mailto:${CONTACT}">${CONTACT}</a></p>
+    <p>For privacy questions or requests about ${APP_NAME}, contact
+      ${DEVELOPER_NAME} at <a href="mailto:${CONTACT}">${CONTACT}</a>.</p>
 
-    <div class="note">
-      <strong>Template notice.</strong> This policy was drafted to match the app's actual
-      behaviour, but it is not legal advice. Have it reviewed before you rely on it, and keep
-      it in step with your Play Console Data Safety answers if the app's behaviour changes.
-    </div>
-
-    <footer>© ${new Date().getFullYear()} ${APP_NAME}</footer>
+    <footer>© ${new Date().getFullYear()} ${DEVELOPER_NAME}</footer>
   </div>
 </main>
 </body>
