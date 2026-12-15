@@ -1,5 +1,5 @@
 /**
- * Privacy policy served at /privacy.
+ * Privacy policy served at /privacy-policy.
  *
  * Keep this policy aligned with the app's account and gameplay data.
  */

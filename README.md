@@ -169,7 +169,7 @@ Two reasons, both learned from a failed deploy:
 
 ## Privacy policy
 
-`GET /privacy` serves the policy Play Console requires. It is written to match
+`GET /privacy-policy` serves the policy Play Console requires. It is written to match
 what the app actually does — a generated device id and a chosen nickname, held
 in memory only — so keep it in step with the Data Safety answers if that
 changes.

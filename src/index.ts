@@ -94,7 +94,7 @@ const http = createServer((req, res) => {
   }
 
   // Play Console requires a publicly reachable privacy policy URL.
-  if (path === '/privacy' || path === '/privacy.html') {
+  if (path === '/privacy-policy' || path === '/privacy' || path === '/privacy.html') {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'public, max-age=3600' })
     res.end(privacyHtml())
     return
